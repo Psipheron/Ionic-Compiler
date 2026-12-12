@@ -42,6 +42,7 @@
 
 # path	kind	run_exit	native	rust
 examples/bootstrap_test.ionic	ok	0	ok	ok
+examples/fib.ionic	ok	0	ok	ok
 # The fused 2-bit GEMV program. With the ML backends forced off (which is how
 # this gate runs) it exits 1 with "Metal not available", so `run_exit` is 1
 # rather than `.` — the program must still compile and run, and that early exit
@@ -55,7 +56,6 @@ examples/fused_gemv_2bit.ionic	ok	1	ok	skip
 # The 3-bit + rank-32 + AWQ successor to the above. Same early exit under the
 # gate's forced-off ML backends, same Rust-bootstrap float-compare gap.
 examples/fused_gemv_3bit.ionic	ok	1	ok	skip
-examples/fib.ionic	ok	0	ok	ok
 # ── Negative tests: the compiler must reject these ──────────────────────────
 # A `neg` entry is the only place a non-zero compile IS the pass condition.
 # Without these, "all examples compile" would be satisfied by deleting the
@@ -101,6 +101,13 @@ examples/mastery/04_pool_polymorphism.ionic	ok	0	ok	ok
 examples/mastery/05_selective.ionic	ok	0	ok	ok
 examples/mastery/07_leak.ionic	ok	0	ok	ok
 examples/mastery/07_model_raii.ionic	ok	0	ok	ok
+# The bootstrap does reject a duplicated parameter, but only at link time
+# (clang: "redefinition of argument") rather than with a diagnostic. The
+# gate asserts rejection, which both backends satisfy.
+examples/mastery/fail/dup_param.ionic	neg	-	ok	ok
+# NOTE: divergence — explain why this row is `skip` before
+#       committing. Measured, not invented.
+examples/mastery/fail/for_var.ionic	neg	-	ok	skip
 examples/mastery/fail/gpu_cpu_io.ionic	neg	-	ok	ok
 examples/mastery/fail/immutable.ionic	neg	-	ok	ok
 # The Rust bootstrap has no shape channel, so it never compares matmul
@@ -110,18 +117,13 @@ examples/mastery/fail/immutable.ionic	neg	-	ok	ok
 # delete this skip when the bootstrap's checker reaches parity.
 examples/mastery/fail/matmul_shape.ionic	neg	-	ok	skip
 examples/mastery/fail/mixed_pool.ionic	neg	-	ok	ok
+examples/mastery/fail/multi_error.ionic	neg	-	ok	ok
+examples/mastery/fail/resolution_miss.ionic	neg	-	ok	ok
 # The Rust bootstrap has no redeclaration check, so it accepts this
 # program and compiles it to code whose inner binding silently wins.
 # Native rejects it. Visible gap, not rot: delete the skip when the
 # bootstrap's checker reaches parity.
 examples/mastery/fail/shadow_local.ionic	neg	-	ok	skip
-examples/mastery/fail/for_var.ionic	neg	-	ok	skip
-# The bootstrap does reject a duplicated parameter, but only at link time
-# (clang: "redefinition of argument") rather than with a diagnostic. The
-# gate asserts rejection, which both backends satisfy.
-examples/mastery/fail/dup_param.ionic	neg	-	ok	ok
-examples/mastery/fail/multi_error.ionic	neg	-	ok	ok
-examples/mastery/fail/resolution_miss.ionic	neg	-	ok	ok
 # The Rust bootstrap accepts both of these — it has no use-after-move or
 # The Rust bootstrap has no tensor-placement checking, so it accepts this
 # program. Native rejects it, which is the documented behaviour — a placement
