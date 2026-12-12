@@ -21,6 +21,14 @@ let REG_X29 = 29;  let REG_X30 = 30;  let REG_XZR = 31;  let REG_SP  = 31;
 let COND_EQ = 0;  let COND_NE = 1;
 let COND_GE = 10; let COND_LT = 11;
 let COND_GT = 12; let COND_LE = 13;
+// The float comparison uses a different set of conditions, because FCMP and
+// CMP arrange the flags differently and only these behave correctly when an
+// operand is NaN:
+//   MI (N set)        — Dn < Dm.  Unordered leaves N clear, so NaN is not <.
+//   LS (C clear or Z) — Dn <= Dm. Unordered sets C and clears Z, so NaN is not <=.
+//   GT (Z clear, N==V) and GE (N==V) are already false when unordered, so the
+//   integer codes above happen to work for them.
+let COND_MI = 4;  let COND_LS = 9;
 
 // ── Binary buffers ────────────────────────────────────────────────────────────
 // text_buf: ARM64 instructions (.text section)
@@ -970,9 +978,17 @@ fn local_set_poison_arr(int64 slot, int64 v) -> int64 {
 // array. That exclusion is what makes `let p = build()` a leak rather than a
 // use-after-free, which is the direction §11.4 chose.
 fn ncg_arr_producer(string callee) -> int64 {
-    if (str_eq(callee, "mlx_to_array"))  { return 1; }
-    if (str_eq(callee, "mlx_shape"))     { return 1; }
-    if (str_eq(callee, "piper_forward")) { return 1; }
+    if (str_eq(callee, "mlx_to_array"))   { return 1; }
+    if (str_eq(callee, "mlx_shape"))      { return 1; }
+    if (str_eq(callee, "piper_forward"))  { return 1; }
+    if (str_eq(callee, "mlx_quantize_2bit"))   { return 1; }
+    if (str_eq(callee, "mlx_dequantize_2bit")) { return 1; }
+    if (str_eq(callee, "mlx_quantize_3bit"))   { return 1; }
+    if (str_eq(callee, "mlx_dequantize_3bit")) { return 1; }
+    if (str_eq(callee, "mlx_quantize_awq_lowrank")) { return 1; }
+    // `mlx_awq_scale_input` is deliberately NOT here: it returns the array it was
+    // given (scaled in place), so it is a borrow, not a fresh allocation. Listing
+    // it would make the exit block release a value the caller still holds.
     return 0;
 }
 
@@ -1703,9 +1719,16 @@ fn ncg_ty_of(int64 n) -> int64 {
         return oty_from_ty(st_field_ty(st, nd_sv[n]));
     }
 
-    // Arithmetic promotes to float, otherwise int.
+    // Arithmetic promotes to float, otherwise int. A *comparison* is neither:
+    // it produces a bool, which travels as an int64. Without the early return
+    // `println(a < b)` picked the float printer from the operands' type and
+    // printed the integer 1 as the double 4.94e-324 (measured).
     if (k == ND_BINOP) {
         let op = nd_iv[n];
+        if (op == OP_EQEQ || op == OP_NEQ || op == OP_LT || op == OP_GT ||
+            op == OP_LTEQ || op == OP_GTEQ || op == OP_AND || op == OP_OR) {
+            return OTY_INT;
+        }
         if (op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV) { return OTY_FLOAT; }
         if (ncg_ty_of(nd_i2[n]) == OTY_FLOAT || ncg_ty_of(nd_i3[n]) == OTY_FLOAT) { return OTY_FLOAT; }
         return OTY_INT;
@@ -1800,6 +1823,63 @@ fn ncg_array_elem_oracle(int64 n) -> int64 {
 fn ncg_elem_ty(int64 n) -> int64 {
     if (n == 0) { return OTY_OTHER; }
     return ncg_array_elem_oracle(nd_i2[n]);
+}
+
+// ── Int → float conversion at mixed-type use sites ───────────────────────────
+//
+// Every float value travels in BOTH a D register and the X register of the same
+// index (the X copy is the raw bit pattern, and it is what is stored, passed,
+// and printed). Integer values travel in X only.
+//
+// So when an operator that emits a float instruction is handed an integer
+// operand, the X register's *integer* bits are reinterpreted as a double unless
+// something converts them first. Nothing did: `7 + 2.5` emitted
+// `fadd d9, d9, d10` with D10 loaded from the integer 7's bit pattern, which is
+// the denormal 3.46e-323, so the answer was 2.5 rather than 9.5. The same hole
+// made `2.5 * 7` return 6.25 instead of 17.5.
+//
+// `ncg_to_float` closes it: it converts in place, leaving the value in D{r} as
+// a double, and is a no-op for an operand the oracle already reports as float.
+//
+// It is deliberately driven by `ncg_ty_of` and not by "is the op OP_FADD",
+// because the checker only promotes an operation to its float form when it knows
+// *both* operand types. An operand of unknown type therefore arrives at an
+// integer op, and converting on a guess would corrupt a correct integer
+// operation. OTY_INT is a positive identification, which is the only thing worth
+// acting on.
+fn ncg_to_float(int64 r, int64 n) -> int64 {
+    if (ncg_ty_of(n) != OTY_INT) { return 0; }
+    a64_scvtf(r, r);   // SCVTF D{r}, X{r}
+    return 0;
+}
+
+// Is this node's static type float64? Used to choose FCMP over CMP.
+fn ncg_is_float(int64 n) -> int64 {
+    if (ncg_ty_of(n) == OTY_FLOAT) { return 1; }
+    return 0;
+}
+
+// The 0=int · 1=string · 2=float coding that `ncg_last_ty` and the
+// `local_is_str` / `local_is_float` / `glob_is_str` / `glob_is_float` columns
+// all speak, answered from the AST rather than from the last emission.
+//
+// This exists because those columns were filled from `ncg_last_ty`, which is a
+// side effect of whichever sub-expression was emitted last. That is fine when
+// the value *is* the last thing emitted and wrong when it is not:
+//
+//     let a = 1.5; let b = 2.5;
+//     let flag = a < b;    // ncg_last_ty was 2, from evaluating `b`
+//     println(flag);       // printed the integer 1 as the double 4.94e-324
+//
+// A comparison produces a bool in a GP register no matter what its operands
+// were. `ncg_ty_of` already says so (`OTY_INT` for every comparison operator),
+// and this is the adapter that lets the binding sites use that answer instead
+// of the leftover.
+fn ncg_static_ty(int64 n) -> int64 {
+    let t = ncg_ty_of(n);
+    if (t == OTY_STR)   { return 1; }
+    if (t == OTY_FLOAT) { return 2; }
+    return 0;
 }
 
 // ── RAII helpers for `model` resources ─────────────────────────────────────────
@@ -2219,19 +2299,29 @@ fn ncg_expr(int64 node) -> int64 {
         }
 
         // ── FMA fusion: a*b + c → FMADD,  a*b - c → FNMSUB ─────────────
+        //
+        // Each operand is converted individually before it reaches the fused
+        // instruction. Without that, `7 * 2.5 + 1.0` fed the integer 7's bit
+        // pattern into FMADD as a double, exactly as the unfused path did.
         if (op == OP_FADD) {
             if (nd_kind[lhs] == ND_BINOP && nd_iv[lhs] == OP_FMUL) {
                 let fa = ncg_expr(nd_i2[lhs]);
+                ncg_to_float(fa, nd_i2[lhs]);
                 let fb = ncg_expr(nd_i3[lhs]);
+                ncg_to_float(fb, nd_i3[lhs]);
                 let fc = ncg_expr(rhs);
+                ncg_to_float(fc, rhs);
                 a64_fmadd(fa, fa, fb, fc);
                 text_u32(0x9E660000 | (fa << 5) | fa);
                 ncg_last_ty = 2; scratch_pop(); scratch_pop(); return fa;
             }
             if (nd_kind[rhs] == ND_BINOP && nd_iv[rhs] == OP_FMUL) {
                 let fc = ncg_expr(lhs);
+                ncg_to_float(fc, lhs);
                 let fa = ncg_expr(nd_i2[rhs]);
+                ncg_to_float(fa, nd_i2[rhs]);
                 let fb = ncg_expr(nd_i3[rhs]);
+                ncg_to_float(fb, nd_i3[rhs]);
                 a64_fmadd(fc, fa, fb, fc);
                 text_u32(0x9E660000 | (fc << 5) | fc);
                 ncg_last_ty = 2; scratch_pop(); scratch_pop(); return fc;
@@ -2239,8 +2329,11 @@ fn ncg_expr(int64 node) -> int64 {
         }
         if (op == OP_FSUB && nd_kind[lhs] == ND_BINOP && nd_iv[lhs] == OP_FMUL) {
             let fa = ncg_expr(nd_i2[lhs]);
+            ncg_to_float(fa, nd_i2[lhs]);
             let fb = ncg_expr(nd_i3[lhs]);
+            ncg_to_float(fb, nd_i3[lhs]);
             let fc = ncg_expr(rhs);
+            ncg_to_float(fc, rhs);
             a64_fnmsub(fa, fa, fb, fc);
             text_u32(0x9E660000 | (fa << 5) | fa);
             ncg_last_ty = 2; scratch_pop(); scratch_pop(); return fa;
@@ -2268,6 +2361,14 @@ fn ncg_expr(int64 node) -> int64 {
         if (op == OP_SHR)    { a64_asr(dr, lr, rr); }
 
         // Float ops — result in D{dr}; sync bits back to X{dr} for GP convention
+        if (op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV) {
+            // Convert an integer operand before the float instruction sees it.
+            // See ncg_to_float: without this the operand's integer bits are
+            // reinterpreted as a double, so `7 + 2.5` was 2.5 and `2.5 * 7`
+            // was 6.25.
+            ncg_to_float(lr, lhs);
+            ncg_to_float(rr, rhs);
+        }
         if (op == OP_FADD) { a64_fadd(dr, lr, rr); }
         if (op == OP_FSUB) { a64_fsub(dr, lr, rr); }
         if (op == OP_FMUL) { a64_fmul(dr, lr, rr); }
@@ -2278,20 +2379,76 @@ fn ncg_expr(int64 node) -> int64 {
         }
 
         // Comparison → bool (0 or 1) in dr
+        //
+        // Two separate implementations, because a comparison on doubles is not a
+        // comparison on their bit patterns. Emitting CMP + CSET here meant every
+        // float comparison was an UNSIGNED INTEGER comparison of the IEEE-754 bit
+        // patterns, which is wrong for every negative number and for NaN:
+        //
+        //     -1.0 < -2.0   → 0xFFFFFFFFFFFFFFFF < 0xC000000000000000 → true
+        //     nan  > 0.0    → 0x7FF8...          > 0                     → true
+        //     1.0  == 1.0   → ...                                    → false
+        //
+        // (all three measured; the third because `1.0` and the value in the second
+        // slot were different bit patterns than assumed, and the last two make
+        // `max_abs` — the check in examples/fused_gemv_2bit.ionic — return NaN.)
+        //
+        // The float arm swaps operands for `>` / `>=` rather than using GT / GE.
+        // On AArch64 an unordered FCMP leaves C=1, Z=0, N=0, V=0, so both GT
+        // (Z==0 && N==V) and GE (N==V) are TRUE of a NaN. MI and LS are the two
+        // conditions that are reliably false when unordered, so every ordering
+        // comparison is expressed as one of those: `a > b` is `b < a`, and
+        // `a >= b` is `b <= a`.
         if (op == OP_EQEQ || op == OP_NEQ || op == OP_LT ||
             op == OP_GT || op == OP_LTEQ || op == OP_GTEQ) {
-            a64_cmp(lr, rr);
-            if (op == OP_EQEQ)  { a64_cset(dr, COND_EQ); }
-            if (op == OP_NEQ) { a64_cset(dr, COND_NE); }
-            if (op == OP_LT)  { a64_cset(dr, COND_LT); }
-            if (op == OP_GT)  { a64_cset(dr, COND_GT); }
-            if (op == OP_LTEQ) { a64_cset(dr, COND_LE); }
-            if (op == OP_GTEQ) { a64_cset(dr, COND_GE); }
+            let lf = ncg_is_float(lhs);
+            let rf = ncg_is_float(rhs);
+            if (lf == 1 || rf == 1) {
+                // Mixed operands: the integer side is converted, the float side is
+                // already in its D register.
+                ncg_to_float(lr, lhs);
+                ncg_to_float(rr, rhs);
+                if (op == OP_EQEQ) {
+                    a64_fcmp(lr, rr); a64_cset(dr, COND_EQ);
+                }
+                if (op == OP_NEQ) {
+                    a64_fcmp(lr, rr); a64_cset(dr, COND_NE);
+                }
+                if (op == OP_LT) {
+                    a64_fcmp(lr, rr); a64_cset(dr, COND_MI);
+                }
+                if (op == OP_LTEQ) {
+                    a64_fcmp(lr, rr); a64_cset(dr, COND_LS);
+                }
+                if (op == OP_GT) {
+                    a64_fcmp(rr, lr); a64_cset(dr, COND_MI);
+                }
+                if (op == OP_GTEQ) {
+                    a64_fcmp(rr, lr); a64_cset(dr, COND_LS);
+                }
+            } else {
+                a64_cmp(lr, rr);
+                if (op == OP_EQEQ)  { a64_cset(dr, COND_EQ); }
+                if (op == OP_NEQ)   { a64_cset(dr, COND_NE); }
+                if (op == OP_LT)    { a64_cset(dr, COND_LT); }
+                if (op == OP_GT)    { a64_cset(dr, COND_GT); }
+                if (op == OP_LTEQ)  { a64_cset(dr, COND_LE); }
+                if (op == OP_GTEQ)  { a64_cset(dr, COND_GE); }
+            }
+            // The result is an int64 0/1 in a GP register, and `ncg_last_ty` is
+            // a side effect that nothing has reset on this path: it still held
+            // whatever the *right operand's* evaluation left there. So
+            // `let flag = a < b` over two floats marked the slot float, and
+            // `println(flag)` printed the integer 1 as the double 4.94e-324
+            // (measured). ncg_ty_of already answers this from the AST, but the
+            // `let` binder reads ncg_last_ty — so both have to agree.
+            ncg_last_ty = 0;
         }
 
         // Logical AND / OR (short-circuit not needed for simple eval)
         if (op == OP_AND) { a64_and(dr, lr, rr); }
         if (op == OP_OR)  { a64_orr(dr, lr, rr); }
+        if (op == OP_AND || op == OP_OR) { ncg_last_ty = 0; }
 
         scratch_pop();   // free rr
         return dr;
@@ -2468,6 +2625,17 @@ fn ncg_expr(int64 node) -> int64 {
         // the correct value. Copying X→D unconditionally is harmless for
         // int/string/struct element types (D is unused by their ops).
         text_u32(0x9E670000 | (r << 5) | r);  // FMOV D{r}, X{r}
+        // ...and the *static* type has to be published too, or a binding whose
+        // initialiser is an element load records the wrong representation.
+        // `let t = d[0]` marked `t` as a non-float slot, so the next
+        // `t + 1.0` was emitted as an integer ADD over two float bit patterns
+        // and stored garbage (measured: 8.99e307 where 2.0 was expected).
+        // The oracle already knows the element type; ask it rather than
+        // inferring from the enclosing array's storage.
+        let elem = ncg_elem_ty(node);
+        if (elem == OTY_FLOAT) { ncg_last_ty = 2; }
+        else if (elem == OTY_STR) { ncg_last_ty = 1; }
+        else { ncg_last_ty = 0; }
         return r;
     }
 
@@ -2933,6 +3101,19 @@ fn ncg_call(int64 node) -> int64 {
     if (str_eq(callee, "mlx_rms_norm"))        { real_callee = "ionic_mlx_rms_norm"; }
     if (str_eq(callee, "mlx_layer_norm"))      { real_callee = "ionic_mlx_layer_norm"; }
     if (str_eq(callee, "mlx_rope"))            { real_callee = "ionic_mlx_rope"; }
+    // Custom Metal kernels: source text in, opaque kernel handle out.
+    if (str_eq(callee, "mlx_kernel_new"))        { real_callee = "ionic_mlx_kernel_new"; }
+    if (str_eq(callee, "mlx_kernel_set_output")) { real_callee = "ionic_mlx_kernel_set_output"; }
+    if (str_eq(callee, "mlx_kernel_apply"))      { real_callee = "ionic_mlx_kernel_apply"; }
+    if (str_eq(callee, "mlx_kernel_free"))       { real_callee = "ionic_mlx_kernel_free"; }
+    if (str_eq(callee, "mlx_eval_many"))         { real_callee = "ionic_mlx_eval_many"; }
+    if (str_eq(callee, "mlx_quantize_2bit"))     { real_callee = "ionic_mlx_quantize_2bit"; }
+    if (str_eq(callee, "mlx_dequantize_2bit"))   { real_callee = "ionic_mlx_dequantize_2bit"; }
+    if (str_eq(callee, "mlx_quantize_3bit"))     { real_callee = "ionic_mlx_quantize_3bit"; }
+    if (str_eq(callee, "mlx_dequantize_3bit"))   { real_callee = "ionic_mlx_dequantize_3bit"; }
+    if (str_eq(callee, "mlx_quantize_awq_lowrank")) { real_callee = "ionic_mlx_quantize_awq_lowrank"; }
+    if (str_eq(callee, "mlx_awq_scale_input"))   { real_callee = "ionic_mlx_awq_scale_input"; }
+    if (str_eq(callee, "now_ns"))                { real_callee = "ionic_now_ns"; }
     if (str_eq(callee, "mlx_available"))       { real_callee = "ionic_mlx_available"; }
     if (str_eq(callee, "mlx_metal_available")) { real_callee = "ionic_mlx_metal_available"; }
     if (str_eq(callee, "mlx_last_error"))      { real_callee = "ionic_mlx_last_error"; }
@@ -3030,8 +3211,14 @@ fn ncg_stmt(int64 node) -> int64 {
         let off     = local_offset(slot);
         let r       = ncg_expr(init);
         // Record string, float, and struct types for future loads of this local.
-        if (ncg_last_ty == 1) { local_set_str(slot, 1); }
-        if (ncg_last_ty == 2) { local_set_float(slot, 1); }
+        //
+        // Asked of the AST, not read off `ncg_last_ty`. That global is a side
+        // effect of emission, so after `let flag = a < b` it held the *right
+        // operand's* type (float), the slot was marked float, and `println(flag)`
+        // printed the integer 1 as the double 4.94e-324. See `ncg_static_ty`.
+        let stat_ty = ncg_static_ty(init);
+        if (stat_ty == 1) { local_set_str(slot, 1); }
+        if (stat_ty == 2) { local_set_float(slot, 1); }
         // The struct type comes from the oracle. Recording it from an emission
         // side effect instead left `let u = t;` (t a top-level global) untyped,
         // so `u.b` then read field 0.
@@ -4042,8 +4229,13 @@ fn ncg_main_wrapper(int64 top_list) -> int64 {
                 let gi = ncg_glob_find(gname);
                 if (gi >= 0) {
                     let ir = ncg_expr(ginit);
-                    if (ncg_last_ty == 1) { glob_is_str[gi]   = 1; }
-                    if (ncg_last_ty == 2) { glob_is_float[gi] = 1; }
+                    // Same rule as a local `let`: ask the AST, not the leftover
+                    // of emission. A global whose initialiser is an element load
+                    // or a comparison would otherwise be recorded as whatever
+                    // type the last sub-expression happened to leave behind.
+                    let gty = ncg_static_ty(ginit);
+                    if (gty == 1) { glob_is_str[gi]   = 1; }
+                    if (gty == 2) { glob_is_float[gi] = 1; }
                     a64_adrp_add(REG_X16, glob_syms[gi]);
                     a64_str(ir, REG_X16, 0);
                     scratch_pop();

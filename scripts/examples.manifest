@@ -42,6 +42,19 @@
 
 # path	kind	run_exit	native	rust
 examples/bootstrap_test.ionic	ok	0	ok	ok
+# The fused 2-bit GEMV program. With the ML backends forced off (which is how
+# this gate runs) it exits 1 with "Metal not available", so `run_exit` is 1
+# rather than `.` — the program must still compile and run, and that early exit
+# is its documented behaviour, not a compile-only placeholder.
+#
+# The Rust bootstrap miscompiles float comparison: it emits `icmp sgt i64` with
+# a `double` operand and clang rejects the IR ("'%r13' defined with type
+# 'double' but expected 'i64'"). `skip` is a real backend gap there; delete it
+# when the bootstrap learns ordered float compare.
+examples/fused_gemv_2bit.ionic	ok	1	ok	skip
+# The 3-bit + rank-32 + AWQ successor to the above. Same early exit under the
+# gate's forced-off ML backends, same Rust-bootstrap float-compare gap.
+examples/fused_gemv_3bit.ionic	ok	1	ok	skip
 examples/fib.ionic	ok	0	ok	ok
 # ── Negative tests: the compiler must reject these ──────────────────────────
 # A `neg` entry is the only place a non-zero compile IS the pass condition.

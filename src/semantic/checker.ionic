@@ -1215,6 +1215,8 @@ fn dtype_bytes(int64 dt) -> int64 {
     if (dt == 5) { return 8; }   // I64
     if (dt == 6) { return 1; }   // BOOL
     if (dt == 7) { return 1; }   // U8
+    if (dt == 8) { return 4; }   // U32 (packed 2-bit code words)
+    if (dt == 9) { return 2; }   // I16
     return -1;
 }
 
@@ -2014,6 +2016,31 @@ fn register_fn_node(int64 node) -> int64 {
         return 0;
     }
 
+    // Arity ceiling. The calling convention passes arguments in X0..X7 — eight
+    // registers — and `ncg_call` evaluates at most that many. A ninth parameter
+    // is silently dropped at the call site and the callee reads whatever was on
+    // the stack, which is a wrong answer with no diagnostic anywhere. Measured:
+    // `fn nine(8 ints, int64 i) -> int64 { return i; }` called with
+    // `nine(1..8, 8641)` returned 75593261234979044.
+    //
+    // Rejecting here rather than widening the ABI is deliberate. Spilling a
+    // ninth argument to the stack would mean the *caller* reserving an outgoing
+    // argument area and the callee reading through a different path — a change
+    // to the whole call sequence for a shape no code in the tree uses. The
+    // honest limit is cheaper and cannot rot.
+    mut n_params = 0;
+    mut pwalk = params_list;
+    while (pwalk != 0) { n_params = n_params + 1; pwalk = nd_i3[pwalk]; }
+    if (n_params > 8) {
+        let ctx = str_concat("function '", str_concat(name, "' has too many parameters"));
+        let msg = str_concat(str_concat(int64_to_str(n_params), " declared; the calling convention passes at most 8"),
+            str_concat(" (X0..X7). Group related values into a struct, or split the function.", ""));
+        let full = str_concat(ctx, str_concat(": ", msg));
+        print_span(nd_iv[node], 1, full);
+        sc_error(full);
+        return 0;
+    }
+
     mut ret_ty = TY_VOID;
     mut ret_sv = "";
     // `node_ty_val_sv` rather than `node_ty_sv`: the latter only encodes a
@@ -2363,7 +2390,14 @@ fn register_builtins() -> int64 {
     bparam(1, TY_TENSOR_CPU);
     register_builtin("mlx_eval",          1, TY_INT64,   "");
     bparam(1, TY_TENSOR_CPU);
-    register_builtin("mlx_to_array",      1, TY_ARRAY,   "");
+    // The element type is float64, and it is *not* a detail of the source
+    // tensor's dtype: `ionic_mlx_to_array` reads whatever the tensor holds and
+    // stores every value as a double bit pattern (`d2i64`). Declaring an empty
+    // sv left `let y = mlx_to_array(h)` untyped, so `y[i] - ref[i]` stayed
+    // OP_SUB and subtracted two IEEE bit patterns as integers — `max error`
+    // printed 2.1e-311 (a denormal, i.e. integer 1 reinterpreted) where the real
+    // error was 0.2. Same hole as mlx_dequantize_2bit had.
+    register_builtin("mlx_to_array",      1, TY_ARRAY,   elem_sv(TY_FLOAT64));
     bparam(1, TY_TENSOR_CPU);
     register_builtin("mlx_item",          1, TY_FLOAT64, "");
     bparam(1, TY_TENSOR_CPU);
@@ -2461,6 +2495,65 @@ fn register_builtins() -> int64 {
     register_builtin("mlx_rope",          5, TY_TENSOR_CPU, "");
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64); bparam(3, TY_FLOAT64);
     bparam(4, TY_INT64); bparam(5, TY_INT64);
+
+    // ── Custom Metal kernels (fused quantised GEMV) ──────────────────────────
+    // These hand MLX kernel *source text* this program owns, instead of calling
+    // an op MLX picks a kernel for. The kernel handle is an opaque int64; the
+    // tensors it dispatches over cross as an [int64] array of handles because a
+    // kernel takes a variable-length list, which is the only variadic shape the
+    // language has.
+    register_builtin("mlx_kernel_new",    5, TY_INT64,  "");
+    bparam(1, TY_STR); bparam(2, TY_STR); bparam(3, TY_STR);
+    bparam(4, TY_STR); bparam(5, TY_STR);
+    register_builtin("mlx_kernel_set_output", 3, TY_INT64, "");
+    bparam(1, TY_INT64); bparam(2, TY_ARRAY); bparam(3, TY_INT64);
+    register_builtin("mlx_kernel_apply",  4, TY_TENSOR_CPU, "");
+    bparam(1, TY_INT64); bparam(2, TY_ARRAY);
+    bparam(3, TY_INT64); bparam(4, TY_INT64);
+    register_builtin("mlx_kernel_free",   1, TY_VOID,   "");
+    bparam(1, TY_INT64);
+    // Batch evaluation. `kernel_apply` is lazy, so a throughput loop queues N
+    // dispatches and syncs once here; an int64 return lets a caller notice a
+    // failure without a second call.
+    register_builtin("mlx_eval_many",     1, TY_INT64,  "");
+    bparam(1, TY_ARRAY);
+    // 2-bit affine quantisation. Pack yields {codes, scales, zeros};
+    // dequantize is the reference path the fused kernel is checked against.
+    register_builtin("mlx_quantize_2bit", 4, TY_ARRAY,  "");
+    bparam(1, TY_ARRAY); bparam(2, TY_INT64);
+    bparam(3, TY_INT64); bparam(4, TY_INT64);
+    register_builtin("mlx_dequantize_2bit", 6, TY_ARRAY, elem_sv(TY_FLOAT64));
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_TENSOR_CPU);
+    bparam(4, TY_INT64); bparam(5, TY_INT64); bparam(6, TY_INT64);
+    // 3-bit affine quantisation. Same shape as the 2-bit pair, but the codes
+    // are a bit stream (see the layout note in src/ionic_runtime_mlx.inc) and
+    // `group` must be a multiple of 32.
+    register_builtin("mlx_quantize_3bit", 4, TY_ARRAY,  "");
+    bparam(1, TY_ARRAY); bparam(2, TY_INT64);
+    bparam(3, TY_INT64); bparam(4, TY_INT64);
+    register_builtin("mlx_dequantize_3bit", 6, TY_ARRAY, elem_sv(TY_FLOAT64));
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_TENSOR_CPU);
+    bparam(4, TY_INT64); bparam(5, TY_INT64); bparam(6, TY_INT64);
+    // Calibrate + quantise + fit the low-rank correction in one call, because
+    // the three steps share the same host-side buffers and doing them
+    // separately would mean copying the weight matrix across the boundary
+    // three times. Yields {codes, scales, zeros, U, V, s}.
+    register_builtin("mlx_quantize_awq_lowrank", 8, TY_ARRAY, "");
+    bparam(1, TY_ARRAY); bparam(2, TY_ARRAY);
+    bparam(3, TY_INT64); bparam(4, TY_INT64); bparam(5, TY_INT64);
+    bparam(6, TY_INT64); bparam(7, TY_INT64); bparam(8, TY_FLOAT64);
+    // Apply the per-channel inverse scale to x in place (returns x).
+    register_builtin("mlx_awq_scale_input", 2, TY_ARRAY, elem_sv(TY_FLOAT64));
+    bparam(1, TY_ARRAY); bparam(2, TY_TENSOR_CPU);
+    // The element type must be declared, not left empty. `ret_sv` for an array
+    // builtin *is* its element type (see elem_sv), and an empty one means
+    // "unknown" — which is what made `let d = mlx_dequantize_2bit(...)` an
+    // untyped array, so `d[i] = d[i] + 1.0` kept OP_ADD instead of being
+    // promoted to OP_FADD. The emitted code then did an integer ADD on two
+    // float bit patterns (measured: -2.76e306 stored where -0.04 was).
+    // Monotonic wall clock in nanoseconds, for benchmark harnesses.
+    register_builtin("now_ns",            0, TY_INT64,  "");
+
     // Diagnostics / memory
     register_builtin("mlx_available",       0, TY_INT64, "");
     register_builtin("mlx_metal_available", 0, TY_INT64, "");
@@ -3497,6 +3590,20 @@ fn sc_program(int64 structs_list, int64 fns_list, int64 top_list) -> int64 {
                 if (ik == ND_STR)                    { decl_ty = TY_STR; }
                 if (ik == ND_ARRAY_LIT)              { decl_ty = TY_ARRAY; decl_sv_val = elem_sv(array_lit_elem_ty(init_nd)); }
                 if (ik == ND_STRUCT_LIT)             { decl_ty = TY_STRUCT; decl_sv_val = nd_sv[init_nd]; }
+                // A call: take the callee's *declared* return type. Without this
+                // a top-level `let a = mk(32);` was TY_UNKNOWN, so `a[5]` typed
+                // as unknown and `a[5] = a[5] + 100.0` kept OP_ADD instead of
+                // being promoted to OP_FADD — the emitted code used an integer
+                // ADD on two float bit patterns and stored garbage. Function
+                // bodies were unaffected because sc_expr resolves the call
+                // there; only the pre-pass had no answer.
+                if (ik == ND_CALL) {
+                    let fi = fn_find(nd_sv[init_nd]);
+                    if (fi != 0) {
+                        decl_ty     = fn_ret_tys[fi];
+                        decl_sv_val = fn_ret_svs[fi];
+                    }
+                }
             }
             if (sv_check_dup_global(gname, nd_line[stmt]) == 1) {
                 // Reported; the first declaration is the one the rest of the

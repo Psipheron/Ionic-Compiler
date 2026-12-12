@@ -78,6 +78,12 @@ fn greet(string name) -> string {
 
 Parameters are typed before their name. Return type follows `->`. Recursion is fully supported.
 
+A function may take at most **8 parameters**. The native calling convention
+passes arguments in `X0`..`X7`, and the call emitter evaluates exactly eight;
+a ninth was previously dropped without a word, so the checker now rejects it at
+compile time. Group related values into a struct, or pass a `[tensor]` / `[int64]`
+array, when a signature would exceed the limit.
+
 ---
 
 ## Control flow
@@ -657,6 +663,7 @@ Lifetime and inspection:
 | Function | Description |
 |----------|-------------|
 | `mlx_eval(tensor t) -> int64` | Force the lazy graph to run (0 ok, -1 error) |
+| `mlx_eval_many(tensor[] batch) -> int64` | Run a whole batch with one device sync (0 ok, -1 error) |
 | `mlx_free(tensor t)` | Release the handle |
 | `mlx_to_array(tensor t) -> float64[]` | Copy out as a flat row-major array (evaluates) |
 | `mlx_item(tensor t) -> float64` | Scalar value of a 1-element tensor (any dtype, converted) |
@@ -729,6 +736,51 @@ Safetensors weights (handles are plain `int64`, not tensors):
 | `mlx_weights_get(int64 w, string name) -> tensor` | Tensor by name |
 | `mlx_save_safetensors(tensor t, string path, string key) -> int64` | Save one tensor |
 | `mlx_weights_free(int64 w)` | Release the weight handle |
+
+Custom Metal kernels (hand a kernel to MLX and let it compile and dispatch it;
+`k` is a plain `int64` handle):
+
+| Function | Description |
+|----------|-------------|
+| `mlx_kernel_new(string name, string in_names, string out_names, string body, string header) -> int64` | Build a kernel from an MSL *body*; names are newline-separated. Returns a handle, or `0` on failure |
+| `mlx_kernel_set_output(int64 k, int64[] shape, int64 dtype) -> int64` | Declare the output shape/dtype (required before `apply`) |
+| `mlx_kernel_apply(int64 k, int64[] handles, int64 grid, int64 tg) -> tensor` | Queue one dispatch (lazy; returns a `tensor@cpu` handle) |
+| `mlx_eval_many(tensor[] batch) -> int64` | Synchronise the device once for a whole batch of queued dispatches |
+| `mlx_kernel_free(int64 k)` | Release the compiled kernel |
+
+Only the kernel *body* is written — `mlx_kernel_new` synthesises the signature
+from the input/output name lists, so `buffer(0..N-1)` are the inputs in
+declaration order and `buffer(N)` is the output. Writing a full
+`[[kernel]] void f(...)` signature fails with "function definition is not allowed
+here". The compile happens once at `mlx_kernel_new`; repeated `apply` calls do
+not recompile. `apply` is lazy — queue N dispatches and evaluate them with one
+`mlx_eval_many` rather than evaluating per dispatch, which serialises a device
+round trip each time. At 2048x512 f16 that is ~0.17 ms/apply against ~0.019
+ms/apply when batched.
+
+Quantisation (host-side pack/unpack plus AWQ calibration; see
+`examples/fused_gemv_2bit.ionic` and `examples/fused_gemv_3bit.ionic`):
+
+| Function | Description |
+|----------|-------------|
+| `mlx_quantize_2bit(float64[] w, int64 dout, int64 din, int64 group) -> int64[]` | Pack a row-major DOUT×DIN matrix into `{codes, scales, zeros}` |
+| `mlx_dequantize_2bit(tensor codes, tensor scales, tensor zeros, int64 dout, int64 din, int64 group) -> float64[]` | Reconstruct the 2-bit matrix |
+| `mlx_quantize_3bit(float64[] w, int64 dout, int64 din, int64 group) -> int64[]` | Same, 3 bits per weight (`group` a multiple of 32 dividing `din`) |
+| `mlx_dequantize_3bit(tensor codes, tensor scales, tensor zeros, int64 dout, int64 din, int64 group) -> float64[]` | Reconstruct the 3-bit matrix |
+| `mlx_quantize_awq_lowrank(float64[] w, float64[] x_sample, int64 dout, int64 din, int64 group, int64 rank, int64 batch, float64 alpha) -> int64[]` | AWQ-scale, quantise, and fit a rank-`rank` residual: `{codes, scales, zeros, U, V, s}` |
+| `mlx_awq_scale_input(float64[] x, tensor s) -> float64[]` | Divide `x` by the per-channel scales `s`, in place; returns `x` |
+
+AWQ's identity is `W x = (W * s)(x / s)` with `s` diagonal: `mlx_quantize_awq_lowrank`
+multiplies W's input-channel columns by `s_j` and fits the residual of the scaled
+matrix; `mlx_awq_scale_input` divides `x` by the same `s_j` at run time, so the
+scale cancels exactly. `alpha = 0` makes every `s_j` exactly `1.0`, so the same
+call is plain min/max quantisation — the bundled example measures both and prints
+the errors rather than asserting the benefit.
+
+The six-tensor return of `mlx_quantize_awq_lowrank` travels as one `[int64]`
+array because a call passes at most eight arguments (see *Functions*); packing the
+quantised representation, which is one value to a caller, is the natural way to
+stay under that.
 
 > **No training algorithms.** There is no optimizer, loss function, or backward
 > pass in this API — deliberately. What ships is the set of primitives a

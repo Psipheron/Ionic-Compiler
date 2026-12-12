@@ -51,6 +51,8 @@ typedef enum {
     IONIC_DT_I64 = 5,
     IONIC_DT_BOOL = 6,
     IONIC_DT_U8 = 7,
+    IONIC_DT_U32 = 8,   /* packed 2-bit code words */
+    IONIC_DT_I16 = 9,
 } IonicDtype;
 
 static mlx_dtype ionic_dtype_to_mlx(int64_t d) {
@@ -62,6 +64,8 @@ static mlx_dtype ionic_dtype_to_mlx(int64_t d) {
         case IONIC_DT_I64:  return MLX_INT64;
         case IONIC_DT_BOOL: return MLX_BOOL;
         case IONIC_DT_U8:   return MLX_UINT8;
+        case IONIC_DT_U32:  return MLX_UINT32;
+        case IONIC_DT_I16:  return MLX_INT16;
         case IONIC_DT_F32:
         default:            return MLX_FLOAT32;
     }
@@ -76,6 +80,8 @@ static int64_t mlx_dtype_to_ionic(mlx_dtype d) {
         case MLX_INT64:     return IONIC_DT_I64;
         case MLX_BOOL:      return IONIC_DT_BOOL;
         case MLX_UINT8:     return IONIC_DT_U8;
+        case MLX_UINT32:    return IONIC_DT_U32;
+        case MLX_INT16:     return IONIC_DT_I16;
         case MLX_FLOAT32:
         default:            return IONIC_DT_F32;
     }
@@ -150,11 +156,23 @@ typedef struct {
     int64_t    bytes;      /* charged against `pool` while this is alive  */
     uint32_t   owns_array; /* 0 after a move: another handle holds `a`    */
     /* How many handles name this allocation. `let b = a` makes this 2, and
-     * `ionic_mlx_free` releases only when the last one goes. This fits the
-     * padding `owns_array` already left before the next 8-byte member, so the
-     * struct stays 40 bytes and no call site moves. */
+     * `ionic_mlx_free` releases only when the last one goes. */
     uint32_t   rc;
+    /* A number that is never reused, assigned once at construction.
+     *
+     * Handle *addresses* are not identities: `mlx_free(a)` returns the 40-byte
+     * struct to the heap, and the next `calloc` for a same-sized handle
+     * usually hands the same address back. Anything that compares raw
+     * `MlxTensor*` values to answer "is this still the value I cached?" is
+     * therefore comparing allocations, not values, and will silently accept a
+     * stale one. That is exactly the question `ionic_mlx_kernel_apply` asks
+     * before reusing its input descriptor, so the answer has to be something
+     * the allocator cannot recycle. */
+    uint64_t   id;
 } MlxTensor;
+
+/* Source of `MlxTensor.id`. Monotonic, process-lifetime, never reused. */
+static uint64_t g_mlx_tensor_ids = 0;
 
 /* The stream an op on this pool must run on. Keeping the pool in the handle —
  * rather than one process-global stream — is what makes `tensor@cpu` and
@@ -331,6 +349,7 @@ static MlxTensor *mlx_tensor_new_at(mlx_array a, int64_t pool) {
     t->bytes      = (int64_t)mlx_array_nbytes(a);
     t->owns_array = 1;
     t->rc         = 1;
+    t->id         = ++g_mlx_tensor_ids;
     pool_charge(pool, t->bytes);
     return t;
 }
@@ -1394,6 +1413,1056 @@ int64_t ionic_mlx_save_safetensors(void *h, const char *path, const char *key) {
     return rc;
 }
 
+
+/* ── Fused quantised GEMV: custom Metal kernels from Ionic ───────────────────
+ *
+ * This is the layer above the op-by-op tensor surface. Where `mlx_matmul` asks
+ * MLX to pick a kernel, these entry points hand MLX *source text* for a kernel
+ * this program owns, and let it compile and dispatch that. It is the same
+ * mechanism MLX's own fast primitives use internally.
+ *
+ * The shape of the API, and why:
+ *
+ *  - `mlx_kernel_new` takes a Metal *body*. mlx-c synthesises the signature
+ *    from the input/output name lists, so buffer(0..N-1) are the inputs in
+ *    declaration order and buffer(N) is the output. Writing a full
+ *    `[[kernel]] void f(...)` signature fails with "function definition is not
+ *    allowed here" — the body is spliced inside a definition MLX writes.
+ *
+ *  - Arguments cross as an `[int64]` array of tensor handles rather than a
+ *    `[tensor]`, because a kernel takes a *list* of tensors whose count varies
+ *    per kernel, and an Ionic array is the only variadic-shaped value the
+ *    language has.
+ *
+ *  - The compile happens once, at `mlx_kernel_new`, and the resulting
+ *    pipeline state is cached by MLX keyed on (name, source, header). Repeated
+ *    `mlx_kernel_apply` calls do not re-compile.
+ * ------------------------------------------------------------------------- */
+
+/* Handles are plain int64 in Ionic so they can live in an array. Magic keeps
+ * a tensor handle from being passed here by mistake (and vice versa). */
+#define IONIC_MLX_KERNEL_MAGIC 0x4D4C584B  /* "MLXK" */
+
+/* Most inputs a kernel may take. The apply path gathers handles into a fixed
+ * array, so this is also the bound on that array. */
+#define IONIC_MLX_MAX_INPUTS 64
+
+typedef struct {
+    uint32_t magic;
+    mlx_fast_metal_kernel k;
+    int      n_in;
+    int      n_out;
+    /* Output specs, one per output. A kernel cannot allocate its own result:
+     * MLX needs the shape and dtype up front to size the buffer. */
+    int      out_shape[IONIC_MLX_MAX_DIMS];
+    int      out_ndim;
+    mlx_dtype out_dtype;
+    char     name[64];
+
+    /* ── Reused per-call descriptors ──────────────────────────────────────
+     *
+     * Building the config and the input vector fresh on every dispatch cost
+     * more than the dispatch itself at these sizes: a 2048x512 f16 GEMV moves
+     * 2 MB, which a GB/s-class loop drains in ~10 us, while six small
+     * allocations plus two frees ran to ~200 us. The measured per-iteration
+     * time was 0.23 ms against a ~0.01 ms transfer floor.
+     *
+     * Both are safe to reuse because `mlx_fast_metal_kernel_apply` takes the
+     * inputs and the config as `const`: it reads them and neither is consumed.
+     * The output vector is still built per call, because each call produces a
+     * distinct array.
+     *
+     * The input handles are compared before the vector is reused, and the
+     * comparison is on `MlxTensor.id`, not on the pointer. A pointer is an
+     * *allocation*, and the allocator recycles: free two inputs and allocate a
+     * structurally different pair and `calloc` will usually hand back the same
+     * addresses, which a pointer comparison reads as "unchanged" and then
+     * dispatches over the cached — now dangling — `mlx_array`s. The id is
+     * assigned once at construction and never reused, so it answers the
+     * question actually being asked. A caller that dispatches over different
+     * tensors gets a rebuilt vector; one that dispatches over the same tensors
+     * — the benchmark loop, and any real decode step reusing its weights —
+     * pays nothing.
+     */
+    mlx_fast_metal_kernel_config cfg;
+    int      cfg_grid;
+    int      cfg_tg;
+    int      cfg_valid;
+
+    mlx_vector_array va;
+    uint64_t va_ids[IONIC_MLX_MAX_INPUTS];
+    int      va_valid;
+} MlxKernel;
+
+static MlxKernel *mlx_kernel_of(void *h) {
+    if (!h) return NULL;
+    MlxKernel *k = (MlxKernel *)h;
+    if (k->magic != IONIC_MLX_KERNEL_MAGIC) {
+        fprintf(stderr, "[ionic/mlx] bad kernel handle\n");
+        return NULL;
+    }
+    return k;
+}
+
+/* Build a kernel from MSL body + header. `in_names` and `out_names` are
+ * newline-separated lists: "x\nU\nV". Newline rather than comma so a name can
+ * never be ambiguous with a separator.
+ *
+ * Returns an opaque handle, or 0 on failure (compile error, bad names). */
+int64_t ionic_mlx_kernel_new(const char *name, const char *in_names,
+                             const char *out_names, const char *body,
+                             const char *header) {
+    ionic_mlx_init();
+    if (!name || !in_names || !out_names || !body) return 0;
+
+    /* Split on '\n'. mlx-c wants a vector_string of names. */
+    mlx_vector_string vin  = mlx_vector_string_new();
+    mlx_vector_string vout = mlx_vector_string_new();
+    char buf[256];
+    size_t bi = 0;
+    int    n_in = 0, n_out = 0;
+    const char *p = in_names;
+    for (;;) {
+        if (*p == '\n' || *p == '\0') {
+            if (bi > 0) { buf[bi] = '\0'; mlx_vector_string_append_value(vin, buf); n_in++; bi = 0; }
+            if (*p == '\0') break;
+        } else if (bi < sizeof(buf) - 1) {
+            buf[bi++] = *p;
+        }
+        p++;
+    }
+    bi = 0;
+    p = out_names;
+    for (;;) {
+        if (*p == '\n' || *p == '\0') {
+            if (bi > 0) { buf[bi] = '\0'; mlx_vector_string_append_value(vout, buf); n_out++; bi = 0; }
+            if (*p == '\0') break;
+        } else if (bi < sizeof(buf) - 1) {
+            buf[bi++] = *p;
+        }
+        p++;
+    }
+    if (n_in == 0 || n_out == 0) {
+        fprintf(stderr, "[ionic/mlx] kernel_new: need at least one input and one output\n");
+        mlx_vector_string_free(vin);
+        mlx_vector_string_free(vout);
+        return 0;
+    }
+
+    MlxKernel *k = (MlxKernel *)calloc(1, sizeof(MlxKernel));
+    if (!k) { mlx_vector_string_free(vin); mlx_vector_string_free(vout); return 0; }
+    k->magic = IONIC_MLX_KERNEL_MAGIC;
+    k->n_in  = n_in;
+    k->n_out = n_out;
+    snprintf(k->name, sizeof(k->name), "%s", name);
+
+    /* ensure_row_contiguous=true: the kernel indexes flat, so MLX must
+     * materialise an actually-contiguous buffer before handing it over.
+     * atomic_outputs=false: every lane writes a distinct element in the shapes
+     * this API targets, so no atomics are needed. */
+    k->k = mlx_fast_metal_kernel_new(name, vin, vout, body,
+                                     header ? header : "",
+                                     /*ensure_row_contiguous*/ true,
+                                     /*atomic_outputs*/ false);
+    mlx_vector_string_free(vin);
+    mlx_vector_string_free(vout);
+
+    if (!k->k.ctx) {
+        fprintf(stderr, "[ionic/mlx] kernel '%s' failed to build (see MLX error above)\n", name);
+        free(k);
+        return 0;
+    }
+    return (int64_t)(intptr_t)k;
+}
+
+/* Declare the output the kernel will produce. Call once per apply-config.
+ * `shape` is an [int64] Ionic array; `dtype` uses the same small-integer ABI as
+ * the rest of the MLX surface (0=f32, 1=f16, 2=bf16, ...). */
+int64_t ionic_mlx_kernel_set_output(void *h, void *shape_arr, int64_t dtype) {
+    MlxKernel *k = mlx_kernel_of(h);
+    if (!k) return -1;
+    IonicArray *sh = (IonicArray *)shape_arr;
+    if (!sh || sh->len < 1 || sh->len > IONIC_MLX_MAX_DIMS) {
+        fprintf(stderr, "[ionic/mlx] kernel_set_output: bad shape\n");
+        return -1;
+    }
+    k->out_ndim = (int)sh->len;
+    for (int64_t i = 0; i < sh->len; i++)
+        k->out_shape[i] = (int)((int64_t *)sh->data)[i];
+    k->out_dtype = ionic_dtype_to_mlx(dtype);
+    return 0;
+}
+
+/* Dispatch. `tensors` is an [int64] array of tensor handles, one per input name
+ * in the order the kernel declared them. Returns a tensor handle (in the GPU
+ * pool) or NULL.
+ *
+ * `grid` is the number of threads to launch; `tg` the threadgroup size. For a
+ * GEMV-shaped kernel these are usually grid = number of output rows and
+ * tg = the SIMD width times however many rows a threadgroup owns.
+ *
+ * The dispatch is LAZY: this only queues the node onto `g_mlx_gpu_stream`. It
+ * does not evaluate, so a caller that wants throughput should apply N times and
+ * then evaluate the N results in one call (`mlx_eval_many`). Evaluating here
+ * would force a device sync per apply and throw away MLX's ability to overlap
+ * the N dispatches — the per-apply cost was ~0.23 ms against a ~0.01 ms
+ * transfer floor, and most of that was the sync, not the work.
+ *
+ * The input vector and the apply config are cached on the handle (see the
+ * MlxKernel comment); only a dispatch over *different* tensors or a different
+ * grid rebuilds them. */
+void *ionic_mlx_kernel_apply(void *h, void *tensors, int64_t grid, int64_t tg) {
+    ionic_mlx_init();
+    MlxKernel *k = mlx_kernel_of(h);
+    if (!k) return NULL;
+    IonicArray *ta = (IonicArray *)tensors;
+    if (!ta || ta->len != k->n_in) {
+        fprintf(stderr, "[ionic/mlx] kernel_apply: expected %d inputs, got %lld\n",
+                k->n_in, (long long)(ta ? ta->len : 0));
+        return NULL;
+    }
+    if (k->out_ndim < 1) {
+        fprintf(stderr, "[ionic/mlx] kernel_apply: call mlx_kernel_set_output first\n");
+        return NULL;
+    }
+    if (grid < 1 || tg < 1) {
+        fprintf(stderr, "[ionic/mlx] kernel_apply: bad grid (%lld) or threadgroup (%lld)\n",
+                (long long)grid, (long long)tg);
+        return NULL;
+    }
+    if (k->n_in > IONIC_MLX_MAX_INPUTS) {
+        fprintf(stderr, "[ionic/mlx] kernel_apply: too many inputs\n");
+        return NULL;
+    }
+
+    /* Reuse the input vector when the tensors are the same ones. `id` is the
+     * identity, not the handle address — see the MlxTensor comment and the
+     * MlxKernel one. Validating each handle as we compare also means a stale
+     * vector can never be dispatched over: a freed handle fails mlx_tensor_of
+     * here rather than silently reusing an array that has gone away. */
+    int same = k->va_valid;
+    MlxTensor *tin[IONIC_MLX_MAX_INPUTS];
+    for (int i = 0; i < k->n_in; i++) {
+        int64_t hv = ((int64_t *)ta->data)[i];
+        MlxTensor *t = mlx_tensor_of((void *)(intptr_t)hv);
+        if (!t) return NULL;
+        tin[i] = t;
+        if (same && k->va_ids[i] != t->id) same = 0;
+    }
+    if (!same) {
+        if (k->va_valid) { mlx_vector_array_free(k->va); k->va_valid = 0; }
+        mlx_array in[IONIC_MLX_MAX_INPUTS];
+        for (int i = 0; i < k->n_in; i++) {
+            in[i]        = tin[i]->a;
+            k->va_ids[i] = tin[i]->id;
+        }
+        k->va       = mlx_vector_array_new_data(in, (size_t)k->n_in);
+        k->va_valid = 1;
+    }
+
+    /* Reuse the config unless the shape of the launch changed. */
+    if (!k->cfg_valid || k->cfg_grid != (int)grid || k->cfg_tg != (int)tg) {
+        if (k->cfg_valid) {
+            mlx_fast_metal_kernel_config_free(k->cfg);
+            k->cfg_valid = 0;
+        }
+        k->cfg = mlx_fast_metal_kernel_config_new();
+        int crc = mlx_ck(mlx_fast_metal_kernel_config_add_output_arg(
+                    k->cfg, k->out_shape, (size_t)k->out_ndim, k->out_dtype));
+        if (crc == 0) crc = mlx_ck(mlx_fast_metal_kernel_config_set_grid(
+                    k->cfg, (int)grid, 1, 1));
+        if (crc == 0) crc = mlx_ck(mlx_fast_metal_kernel_config_set_thread_group(
+                    k->cfg, (int)tg, 1, 1));
+        if (crc != 0) {
+            mlx_fast_metal_kernel_config_free(k->cfg);
+            k->cfg_valid = 0;
+            return NULL;
+        }
+        k->cfg_grid  = (int)grid;
+        k->cfg_tg    = (int)tg;
+        k->cfg_valid = 1;
+    }
+
+    mlx_vector_array outs = mlx_vector_array_new();
+    int rc = mlx_ck(mlx_fast_metal_kernel_apply(
+                &outs, k->k, k->va, k->cfg, g_mlx_gpu_stream));
+    if (rc != 0) { mlx_vector_array_free(outs); return NULL; }
+
+    if (mlx_vector_array_size(outs) != (size_t)k->n_out) {
+        fprintf(stderr, "[ionic/mlx] kernel_apply: expected %d outputs, got %zu\n",
+                k->n_out, mlx_vector_array_size(outs));
+        mlx_vector_array_free(outs);
+        return NULL;
+    }
+    mlx_array out = mlx_array_new();
+    rc = mlx_ck(mlx_vector_array_get(&out, outs, 0));
+    mlx_vector_array_free(outs);
+    if (rc != 0) return NULL;
+    /* SRAM, matching the `tensor@cpu` this is declared as on the Ionic side.
+     * The kernel still *runs* on the GPU; the pool says where the result's
+     * bytes are accounted. Declaring one pool while charging another would make
+     * mlx_pool_bytes() disagree with the checker's own bookkeeping. Use
+     * .toGpu() when the result is to be consumed inside a `gpu { }` block. */
+    return mlx_tensor_new_at(out, IONIC_POOL_CPU);
+}
+
+void ionic_mlx_kernel_free(void *h) {
+    MlxKernel *k = mlx_kernel_of(h);
+    if (!k) return;
+    if (k->va_valid)  mlx_vector_array_free(k->va);
+    if (k->cfg_valid) mlx_fast_metal_kernel_config_free(k->cfg);
+    mlx_fast_metal_kernel_free(k->k);
+    k->magic = 0;
+    free(k);
+}
+
+/* Evaluate a whole `[tensor]` batch with ONE device synchronisation.
+ *
+ * `mlx_kernel_apply` queues a node and returns; N applies followed by this is
+ * the throughput path, and it is the reason `apply` is lazy. `mlx_array_eval`
+ * per element would serialise N device round trips — measured 0.23 ms per
+ * iteration against a ~0.01 ms transfer floor at DIN=512, so the sync dwarfed
+ * the arithmetic. `mlx_eval(vector)` hands MLX the whole set, and it is free to
+ * schedule them across the GPU as it sees fit before waiting once.
+ *
+ * The batch size is bounded by what one stack array can hold; callers driving
+ * a longer loop chunk it themselves (the fused GEMV example does exactly that).
+ *
+ * Returns 0 on success, -1 on any failure. Every element is evicted from the
+ * lazy graph by the time this returns, so the results are safe to read. */
+#define IONIC_MLX_MAX_EVAL_BATCH 256
+
+int64_t ionic_mlx_eval_many(void *tensors) {
+    ionic_mlx_init();
+    IonicArray *ta = (IonicArray *)tensors;
+    if (!ta || ta->len < 1) {
+        fprintf(stderr, "[ionic/mlx] eval_many: empty batch\n");
+        return -1;
+    }
+    if (ta->len > IONIC_MLX_MAX_EVAL_BATCH) {
+        fprintf(stderr, "[ionic/mlx] eval_many: batch of %lld exceeds the %d limit\n",
+                (long long)ta->len, IONIC_MLX_MAX_EVAL_BATCH);
+        return -1;
+    }
+
+    mlx_array arr[IONIC_MLX_MAX_EVAL_BATCH];
+    for (int64_t i = 0; i < ta->len; i++) {
+        int64_t hv = ((int64_t *)ta->data)[i];
+        MlxTensor *t = mlx_tensor_of((void *)(intptr_t)hv);
+        if (!t) return -1;
+        arr[i] = t->a;
+    }
+
+    /* mlx_vector_array_new_data copies the descriptor list, not the arrays:
+     * each mlx_array in the vector is the same refcounted handle. So freeing
+     * `va` afterwards releases only the vector, never a live tensor. */
+    mlx_vector_array va = mlx_vector_array_new_data(arr, (size_t)ta->len);
+    int rc = mlx_ck(mlx_eval(va));
+    mlx_vector_array_free(va);
+    return rc;
+}
+
+/* ── 2-bit affine quantisation: pack / unpack, host side ─────────────────────
+ *
+ * Layout is the one the fused kernel indexes, so packing and reading agree by
+ * construction:
+ *
+ *   codes:  shape [DIN/16, DOUT], codes[w][row], one uint32 per (word, row)
+ *           16 consecutive 2-bit codes live in one uint32, code k at bits 2k.
+ *           `row` is the outer index in the array's *second* dimension, so a
+ *           32-lane threadgroup walking `row` reads 128 contiguous bytes.
+ *   scales: shape [DIN/32, DOUT], scales[g][row]      (one per 32 weights)
+ *   zeros:  shape [DIN/32, DOUT], zeros[g][row]
+ *
+ * Both transposed forms put `row` last, which is what makes the loads
+ * coalesced. Writing them row-major is the natural thing to do and is silently
+ * 2.2x slower — verified by measurement, not assumed.
+ *
+ * All values cross as [float64] / [int64]; f16 conversion happens here.
+ * ------------------------------------------------------------------------- */
+
+/* Quantise a row-major [float64] weight matrix (DOUT rows x DIN cols) into
+ * packed 2-bit codes + per-group affine params.
+ *
+ * Returns a 3-element [int64] array: {codes_handle, scales_handle, zeros_handle}
+ * where the first is a uint32 tensor and the last two are f16 tensors, all in
+ * SRAM. The caller owns all three.
+ *
+ * `group` must be a multiple of 16 and divide DIN. 32 is the usual choice
+ * (one SIMD-group worth of weights shares a scale). */
+void *ionic_mlx_quantize_2bit(void *w_arr, int64_t dout, int64_t din, int64_t group) {
+    ionic_mlx_init();
+    IonicArray *wa = (IonicArray *)w_arr;
+    if (!wa || dout < 1 || din < 1) {
+        fprintf(stderr, "[ionic/mlx] quantize_2bit: bad args\n");
+        return NULL;
+    }
+    if ((int64_t)wa->len != dout * din) {
+        fprintf(stderr, "[ionic/mlx] quantize_2bit: expected %lld values, got %lld\n",
+                (long long)(dout * din), (long long)wa->len);
+        return NULL;
+    }
+    if (group < 16 || (group % 16) != 0 || (din % group) != 0) {
+        fprintf(stderr, "[ionic/mlx] quantize_2bit: group must be a multiple of 16 "
+                        "that divides din (got %lld, din %lld)\n",
+                (long long)group, (long long)din);
+        return NULL;
+    }
+
+    int64_t nw = din / 16;        /* words per row        */
+    int64_t ng = din / group;     /* scale groups per row */
+    int64_t nvals = nw * dout;
+    int64_t ngv   = ng * dout;
+
+    uint32_t *codes  = (uint32_t *)calloc((size_t)nvals, 4);
+    _Float16 *scales = (_Float16 *)calloc((size_t)ngv, 2);
+    _Float16 *zeros  = (_Float16 *)calloc((size_t)ngv, 2);
+    if (!codes || !scales || !zeros) { free(codes); free(scales); free(zeros); return NULL; }
+
+    const int64_t *src = (const int64_t *)wa->data;
+    for (int64_t row = 0; row < dout; row++) {
+        for (int64_t g = 0; g < ng; g++) {
+            double mn = 1e30, mx = -1e30;
+            for (int64_t k = 0; k < group; k++) {
+                double v; memcpy(&v, &src[row * din + g * group + k], 8);
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            /* 2 bits give levels 0..3, so step = range/3. A flat group would
+             * divide by zero; guard and store the group verbatim. */
+            double step = (mx - mn) / 3.0;
+            if (!(step > 1e-30)) { step = 1e-30; }
+            scales[g * dout + row] = (_Float16)step;
+            zeros [g * dout + row] = (_Float16)mn;
+            for (int64_t k = 0; k < group; k++) {
+                double v; memcpy(&v, &src[row * din + g * group + k], 8);
+                double q = (v - mn) / step;
+                long qi = lround(q);
+                if (qi < 0) qi = 0;
+                if (qi > 3) qi = 3;
+                int64_t d = g * group + k;
+                codes[(d / 16) * dout + row] |= ((uint32_t)qi) << ((d % 16) * 2);
+            }
+        }
+    }
+
+    int cs[2]  = {(int)nw, (int)dout};
+    int ss[2]  = {(int)ng, (int)dout};
+    mlx_array ac = mlx_array_new_data(codes,  cs, 2, MLX_UINT32);
+    mlx_array as = mlx_array_new_data(scales, ss, 2, MLX_FLOAT16);
+    mlx_array az = mlx_array_new_data(zeros,  ss, 2, MLX_FLOAT16);
+    free(codes); free(scales); free(zeros);
+
+    void *hc = mlx_tensor_new(ac);
+    void *hs = mlx_tensor_new(as);
+    void *hz = mlx_tensor_new(az);
+    if (!hc || !hs || !hz) return NULL;
+
+    IonicArray *out = ionic_array_alloc(3);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hc);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hs);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hz);
+    return out;
+}
+
+/* Reconstruct a row-major [float64] matrix from packed codes + params. This is
+ * the reference path: it is what the fused kernel's output is checked against,
+ * and it is also how you get a dense matrix back for a dense fallback. */
+void *ionic_mlx_dequantize_2bit(void *codes, void *scales, void *zeros,
+                               int64_t dout, int64_t din, int64_t group) {
+    MlxTensor *tc = mlx_tensor_of(codes);
+    MlxTensor *ts = mlx_tensor_of(scales);
+    MlxTensor *tz = mlx_tensor_of(zeros);
+    if (!tc || !ts || !tz) return NULL;
+    if (mlx_ck(mlx_array_eval(tc->a)) != 0) return NULL;
+    if (mlx_ck(mlx_array_eval(ts->a)) != 0) return NULL;
+    if (mlx_ck(mlx_array_eval(tz->a)) != 0) return NULL;
+
+    const uint32_t *pc = mlx_array_data_uint32(tc->a);
+    const _Float16 *ps = (const _Float16 *)mlx_array_data_float16(ts->a);
+    const _Float16 *pz = (const _Float16 *)mlx_array_data_float16(tz->a);
+    if (!pc || !ps || !pz) return NULL;
+
+    int64_t nw = din / 16, ng = din / group;
+    IonicArray *out = ionic_array_alloc(dout * din);
+    for (int64_t row = 0; row < dout; row++) {
+        for (int64_t d = 0; d < din; d++) {
+            uint32_t w   = pc[(d / 16) * dout + row];
+            uint32_t q   = (w >> ((d % 16) * 2)) & 0x3u;
+            double  s    = (double)ps[(d / group) * dout + row];
+            double  z    = (double)pz[(d / group) * dout + row];
+            double  v    = (double)q * s + z;
+            ionic_array_push_i64(out, d2i64(v));
+        }
+    }
+    (void)nw; (void)ng;
+    return out;
+}
+
+/* ── 3-bit affine quantisation ───────────────────────────────────────────────
+ *
+ * Why 3 bits and not 2. A 2-bit code has four levels, so a group's residual is
+ * forced onto {0, 1/3, 2/3, 1} of its range: the rounding error per weight is
+ * up to 1/6 of the group spread, and it is systematic rather than random, so it
+ * survives the low-rank correction as a bias. Eight levels cut the worst-case
+ * step to 1/14 of the spread, and the error that remains is small enough that
+ * the rank-32 correction absorbs what a rank-8 correction could not.
+ *
+ * Bit layout. 3 bits do not tile a 32-bit word, so the packing is a genuine bit
+ * stream rather than the shift-and-mask of the 2-bit form:
+ *
+ *   codes: shape [NROWS, WORDS_PER_ROW + 1] uint32
+ *
+ *          The `+1` is a pad word. A 3-bit code can straddle a word boundary
+ *          (code 10 starts at bit 30 of word 0 and runs into word 1), so the
+ *          unpacker always reads two consecutive words as one 64-bit window and
+ *          shifts out 3 bits at a time. Without the pad the last code of every
+ *          row would read past the row's end. Padding by a word per row rather
+ *          than by a word per tensor keeps the row stride a function of DIN
+ *          alone, which is what lets a lane compute its own row address.
+ *
+ *          Indexing is `codes[row * (WPR+1) + word]` — row-major, not the
+ *          transposed form the 2-bit kernel uses. That is deliberate. A 3-bit
+ *          stream has no natural alignment with a lane index, so the coalesced
+ *          read a transposed layout buys is only available when whole 32-lane
+ *          groups read consecutive rows of *different* words; with RK=32 the
+ *          correction dominates instruction cost anyway. Measured below.
+ *
+ *   scales/zeros: shape [DIN/GROUP, DOUT], one affine pair per GROUP weights,
+ *          transposed so a threadgroup walking rows reads contiguous f16.
+ *
+ * GROUP must be a multiple of 32: 32 weights are 96 bits, exactly three words,
+ * so only then does one group end on a word boundary. 16 would leave a group
+ * mid-word and make the per-group scale lookup a branch per weight.
+ *
+ * The values crossing are identical in kind to the 2-bit path: a row-major
+ * [float64] weight array in, tensors out, all SRAM.
+ */
+
+/* How many 32-bit words one row of 3-bit codes occupies, including the pad.
+ * Kept as a function so the packer, the unpacker and the header generator in
+ * the example cannot drift from each other. */
+static int64_t q3_words_per_row(int64_t din) { return din * 3 / 32 + 1; }
+
+/* Pack a row-major [float64] matrix into 3-bit codes + per-group affine params.
+ *
+ * Returns {codes, scales, zeros} like the 2-bit form. `group` must be a
+ * multiple of 32 and divide din.
+ */
+void *ionic_mlx_quantize_3bit(void *w_arr, int64_t dout, int64_t din, int64_t group) {
+    ionic_mlx_init();
+    IonicArray *wa = (IonicArray *)w_arr;
+    if (!wa || dout < 1 || din < 1) {
+        fprintf(stderr, "[ionic/mlx] quantize_3bit: bad args\n");
+        return NULL;
+    }
+    if ((int64_t)wa->len != dout * din) {
+        fprintf(stderr, "[ionic/mlx] quantize_3bit: expected %lld values, got %lld\n",
+                (long long)(dout * din), (long long)wa->len);
+        return NULL;
+    }
+    if (group < 32 || (group % 32) != 0 || (din % group) != 0) {
+        fprintf(stderr, "[ionic/mlx] quantize_3bit: group must be a multiple of 32 "
+                        "that divides din (got %lld, din %lld)\n",
+                (long long)group, (long long)din);
+        return NULL;
+    }
+
+    int64_t wpr = q3_words_per_row(din);   /* words per row incl. pad */
+    int64_t ng  = din / group;             /* scale groups per row    */
+    int64_t ngv = ng * dout;
+
+    uint32_t *codes  = (uint32_t *)calloc((size_t)(wpr * dout), 4);
+    _Float16 *scales = (_Float16 *)calloc((size_t)ngv, 2);
+    _Float16 *zeros  = (_Float16 *)calloc((size_t)ngv, 2);
+    if (!codes || !scales || !zeros) { free(codes); free(scales); free(zeros); return NULL; }
+
+    const int64_t *src = (const int64_t *)wa->data;
+    for (int64_t row = 0; row < dout; row++) {
+        uint32_t *crow = codes + row * wpr;
+        for (int64_t g = 0; g < ng; g++) {
+            double mn = 1e30, mx = -1e30;
+            for (int64_t k = 0; k < group; k++) {
+                double v; memcpy(&v, &src[row * din + g * group + k], 8);
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            /* 3 bits give levels 0..7, so the step is range/7. */
+            double step = (mx - mn) / 7.0;
+            if (!(step > 1e-30)) { step = 1e-30; }
+            scales[g * dout + row] = (_Float16)step;
+            zeros [g * dout + row] = (_Float16)mn;
+
+            for (int64_t k = 0; k < group; k++) {
+                double v; memcpy(&v, &src[row * din + g * group + k], 8);
+                double q = (v - mn) / step;
+                long qi = lround(q);
+                if (qi < 0) qi = 0;
+                if (qi > 7) qi = 7;
+
+                int64_t bit = (g * group + k) * 3;   /* bit offset within row */
+                int64_t w   = bit >> 5;              /* word index            */
+                int64_t sh  = bit & 31;              /* shift within word     */
+                /* The code may straddle: write the low part, then whatever
+                 * does not fit into the next word. `crow[w+1]` is safe because
+                 * every row is padded by one word. */
+                crow[w] |= (uint32_t)qi << sh;
+                if (sh > 29) crow[w + 1] |= (uint32_t)qi >> (32 - sh);
+            }
+        }
+    }
+
+    int cs[2] = {(int)dout, (int)wpr};
+    int ss[2] = {(int)ng,   (int)dout};
+    mlx_array ac = mlx_array_new_data(codes,  cs, 2, MLX_UINT32);
+    mlx_array as = mlx_array_new_data(scales, ss, 2, MLX_FLOAT16);
+    mlx_array az = mlx_array_new_data(zeros,  ss, 2, MLX_FLOAT16);
+    free(codes); free(scales); free(zeros);
+
+    void *hc = mlx_tensor_new(ac);
+    void *hs = mlx_tensor_new(as);
+    void *hz = mlx_tensor_new(az);
+    if (!hc || !hs || !hz) return NULL;
+
+    IonicArray *out = ionic_array_alloc(3);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hc);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hs);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hz);
+    return out;
+}
+
+/* Read one 3-bit code out of a packed row. Shared by the host unpacker and by
+ * the generated MSL, so the two cannot disagree about the layout. */
+static uint32_t q3_code_at(const uint32_t *row, int64_t idx) {
+    int64_t bit = idx * 3;
+    int64_t w   = bit >> 5;
+    int64_t sh  = bit & 31;
+    uint64_t win = (uint64_t)row[w] | ((uint64_t)row[w + 1] << 32);
+    return (uint32_t)((win >> sh) & 0x7u);
+}
+
+/* Reconstruct a row-major [float64] matrix from 3-bit codes + params. */
+void *ionic_mlx_dequantize_3bit(void *codes, void *scales, void *zeros,
+                               int64_t dout, int64_t din, int64_t group) {
+    MlxTensor *tc = mlx_tensor_of(codes);
+    MlxTensor *ts = mlx_tensor_of(scales);
+    MlxTensor *tz = mlx_tensor_of(zeros);
+    if (!tc || !ts || !tz) return NULL;
+    if (mlx_ck(mlx_array_eval(tc->a)) != 0) return NULL;
+    if (mlx_ck(mlx_array_eval(ts->a)) != 0) return NULL;
+    if (mlx_ck(mlx_array_eval(tz->a)) != 0) return NULL;
+
+    const uint32_t *pc = mlx_array_data_uint32(tc->a);
+    const _Float16 *ps = (const _Float16 *)mlx_array_data_float16(ts->a);
+    const _Float16 *pz = (const _Float16 *)mlx_array_data_float16(tz->a);
+    if (!pc || !ps || !pz) return NULL;
+
+    int64_t wpr = q3_words_per_row(din);
+    IonicArray *out = ionic_array_alloc(dout * din);
+    for (int64_t row = 0; row < dout; row++) {
+        for (int64_t d = 0; d < din; d++) {
+            uint32_t q = q3_code_at(pc + row * wpr, d);
+            double   s = (double)ps[(d / group) * dout + row];
+            double   z = (double)pz[(d / group) * dout + row];
+            ionic_array_push_i64(out, d2i64((double)q * s + z));
+        }
+    }
+    return out;
+}
+
+/* ── Activation-aware scaling + low-rank residual fit ────────────────────────
+ *
+ * Two separate ideas that share one entry point because they are always used
+ * together and both need the same inputs (the weights and a sample of the
+ * activations that will meet them).
+ *
+ * ## AWQ-style channel scaling
+ *
+ * Quantising W directly is the obvious thing and it is not the best thing,
+ * because not every input channel matters equally. A channel j whose
+ * activations are always ~0 can be quantised into the ground and nothing is
+ * lost; a channel with one large outlier activation needs its resolution where
+ * the outlier is. Activating-aware quantisation (AWQ) uses that: pick a
+ * per-input-channel scale
+ *
+ *      s_j = mean_over_batch(|X[:, j]|) ^ alpha          (alpha ~ 0.5)
+ *
+ * and quantise the *scaled* matrix W[:, j] * s_j instead. Multiplying a channel
+ * up by its own activation magnitude puts every column at a comparable scale, so
+ * a group's min/max span is not spent on the wide columns at the expense of the
+ * narrow ones. At runtime the input is divided by the same s_j before the
+ * product:
+ *
+ *      y = (W * s) (x / s)   =   W x
+ *
+ * which is exact in real arithmetic: the scale cancels. The trick is *where* it
+ * cancels. s is diagonal, so it can be folded into whatever produces x — the
+ * preceding LayerNorm/RMSNorm weight — for free, and the GEMV never pays for it.
+ * This example does not have a preceding norm to fold into, so it applies the
+ * division to x explicitly and the timing includes that; a real transformer
+ * layer folds it and pays nothing (see docs/guide.md).
+ *
+ * alpha = 0 is exactly the unscaled case, and alpha = 1 fully equalises the
+ * channels, which throws away the relative importance information that made
+ * the measurement worth taking. 0.5 is the value the AWQ paper lands on and the
+ * one this implementation defaults to; it is a parameter rather than a constant
+ * so the example can measure 0 vs 0.5 and show the difference rather than assert
+ * it.
+ *
+ * ## Rank-R residual
+ *
+ * Quantisation leaves a residual R = W - dequant(codes). R is low-rank in
+ * practice: a weight matrix's energy concentrates in a few directions, and the
+ * part quantisation could not represent is mostly the tail of that spectrum.
+ * Fit U (DOUT x R), V (DIN x R) minimising ||R - U V^T||_F and carry them
+ * alongside the codes; the GEMV adds U (V^T x).
+ *
+ * The fit is the truncated SVD of R. Rather than ask MLX for a full SVD — which
+ * for a 2048x512 R allocates a 2048x2048 U and throws away all but 32 columns —
+ * this forms the smaller Gram matrix and diagonalises it. With DOUT >= DIN:
+ *
+ *      G = R^T R          (DIN x DIN, here 512x512 = 1 MB)
+ *      G = Q L Q^T        (eigh; L ascending)
+ *      V = Q[:, -R:]      (top-R right singular vectors)
+ *      U = R V            (DOUT x R)
+ *
+ * which is exact — the top-R triples of R^T R *are* the top-R squared singular
+ * values and right singular vectors of R — and allocates DIN^2 instead of
+ * DOUT^2. When DOUT < DIN the factors swap around the other Gram matrix R R^T.
+ * Only the product U V^T matters, so the signs of the singular vectors are free;
+ * no sign convention is imposed.
+ *
+ * Returns {U, V, s} as f16 tensors (V is DIN x R, U is DOUT x R, s is the DIN-
+ * long per-channel scale). f16 because these are 0.1%-of-total-bytes side
+ * channels and the precision is not the binding constraint; the codes are.
+ */
+
+/* Mean of |column j| over the `batch` rows of `x` (row-major, batch x din),
+ * raised to `alpha`, floored so a dead channel cannot produce a division by
+ * zero. Written out rather than using MLX because the result is needed on the
+ * host to scale W before quantising it, and a round trip through the GPU for a
+ * DIN-long vector is not worth the code. */
+static void awq_channel_scale(const double *x, int64_t batch, int64_t din,
+                             double alpha, double *s_out) {
+    for (int64_t j = 0; j < din; j++) {
+        double acc = 0.0;
+        for (int64_t i = 0; i < batch; i++) acc += fabs(x[i * din + j]);
+        double mean = batch > 0 ? acc / (double)batch : 0.0;
+        double s = pow(mean > 0.0 ? mean : 0.0, alpha);
+        if (!(s > 1e-8)) s = 1e-8;      /* a channel with no activation at all */
+        s_out[j] = s;
+    }
+}
+
+/* Fit W ~= U V^T by truncated SVD, working through whichever Gram matrix is
+ * smaller. W is dout x din, row-major. U_out is dout x r, V_out is din x r,
+ * both row-major, and both must be preallocated by the caller. Returns 0 on
+ * success. */
+static int lowrank_fit(const double *w, int64_t dout, int64_t din, int64_t r,
+                       double *u_out, double *v_out) {
+    if (r < 1 || r > (dout < din ? dout : din)) return -1;
+
+    mlx_stream s = g_mlx_cpu_stream;
+    int rc = 0;
+    mlx_array W = mlx_array_new(), WT = mlx_array_new(), G = mlx_array_new();
+    mlx_array evals = mlx_array_new(), evecs = mlx_array_new();
+    mlx_array Q = mlx_array_new(), Uarr = mlx_array_new(), Varr = mlx_array_new();
+
+    mlx_array a_f64 = mlx_array_new_data((void *)w, (int[]){ (int)dout, (int)din },
+                                         2, MLX_FLOAT64);
+    if (mlx_ck(mlx_astype(&W, a_f64, MLX_FLOAT32, s)) != 0) { rc = -1; goto done; }
+    if (mlx_ck(mlx_transpose_axes(&WT, W, (int[]){ 1, 0 }, 2, s)) != 0) { rc = -1; goto done; }
+
+    if (dout >= din) {
+        /* G = W^T W, din x din. */
+        if (mlx_ck(mlx_matmul(&G, WT, W, s)) != 0) { rc = -1; goto done; }
+        if (mlx_ck(mlx_linalg_eigh(&evals, &evecs, G, "L", s)) != 0) { rc = -1; goto done; }
+        /* eigh returns ascending eigenvalues with the eigenvectors in the
+         * *columns* of `evecs` (verified, not assumed: see the probe in the
+         * commit message). The top-r are therefore the last r columns. */
+        int nd = (int)mlx_array_ndim(evecs);
+        int dim = mlx_array_shape(evecs)[0];
+        if (nd != 2) { rc = -1; goto done; }
+        int st[2] = { 0, dim - (int)r };
+        int sp[2] = { dim, dim };
+        int sd[2] = { 1, 1 };
+        if (mlx_ck(mlx_slice(&Q, evecs, st, 2, sp, 2, sd, 2, s)) != 0) { rc = -1; goto done; }
+        if (mlx_ck(mlx_matmul(&Uarr, W, Q, s)) != 0) { rc = -1; goto done; }
+        if (mlx_ck(mlx_array_set(&Varr, Q)) != 0) { rc = -1; goto done; }
+    } else {
+        /* G = W W^T, dout x dout. Then U = top-r left singular vectors and
+         * V = W^T U. */
+        if (mlx_ck(mlx_matmul(&G, W, WT, s)) != 0) { rc = -1; goto done; }
+        if (mlx_ck(mlx_linalg_eigh(&evals, &evecs, G, "L", s)) != 0) { rc = -1; goto done; }
+        int nd = (int)mlx_array_ndim(evecs);
+        int dim = mlx_array_shape(evecs)[0];
+        if (nd != 2) { rc = -1; goto done; }
+        int st[2] = { 0, dim - (int)r };
+        int sp[2] = { dim, dim };
+        int sd[2] = { 1, 1 };
+        if (mlx_ck(mlx_slice(&Q, evecs, st, 2, sp, 2, sd, 2, s)) != 0) { rc = -1; goto done; }
+        if (mlx_ck(mlx_array_set(&Uarr, Q)) != 0) { rc = -1; goto done; }
+        if (mlx_ck(mlx_matmul(&Varr, WT, Q, s)) != 0) { rc = -1; goto done; }
+    }
+
+    if (mlx_ck(mlx_array_eval(Uarr)) != 0) { rc = -1; goto done; }
+    if (mlx_ck(mlx_array_eval(Varr)) != 0) { rc = -1; goto done; }
+
+    /* Copy out. mlx_array_data_float32 is only valid after eval, which the two
+     * calls above guarantee. */
+    {
+        const float *pu = mlx_array_data_float32(Uarr);
+        const float *pv = mlx_array_data_float32(Varr);
+        if (!pu || !pv) { rc = -1; goto done; }
+        for (int64_t i = 0; i < dout * r; i++) u_out[i] = (double)pu[i];
+        for (int64_t i = 0; i < din  * r; i++) v_out[i] = (double)pv[i];
+    }
+
+done:
+    mlx_array_free(a_f64);
+    mlx_array_free(W); mlx_array_free(WT); mlx_array_free(G);
+    mlx_array_free(evals); mlx_array_free(evecs);
+    mlx_array_free(Q); mlx_array_free(Uarr); mlx_array_free(Varr);
+    return rc;
+}
+
+/* Scale W's input channels by `s`, quantise the scaled matrix, dequantise it and
+ * fit the low-rank residual of *(scaled)* W. Returns {codes, scales, zeros, U,
+ * V, s} — six tensors in one array, so a caller gets the whole quantised
+ * representation in one allocation.
+ *
+ * The returned U/V/s are for the scaled problem. The GEMV computes
+ * (dequant + U V^T) (x / s), which equals W x exactly: see the scale-cancelling
+ * argument in the comment above.
+ *
+ * `x_sample` is a [float64] array holding `batch` rows of DIN activations; it is
+ * what the channel scales are measured from. Pass alpha = 0 to skip the
+ * calibration entirely and recover plain min/max quantisation, which is what
+ * makes the effect measurable rather than asserted.
+ */
+void *ionic_mlx_quantize_awq_lowrank(void *w_arr, void *x_sample,
+                                    int64_t dout, int64_t din, int64_t group,
+                                    int64_t rank, int64_t batch, int64_t alpha_bits) {
+    ionic_mlx_init();
+    IonicArray *wa = (IonicArray *)w_arr;
+    IonicArray *xa = (IonicArray *)x_sample;
+    if (!wa || dout < 1 || din < 1 || rank < 1) {
+        fprintf(stderr, "[ionic/mlx] awq_lowrank: bad args\n");
+        return NULL;
+    }
+    if ((int64_t)wa->len != dout * din) {
+        fprintf(stderr, "[ionic/mlx] awq_lowrank: expected %lld weights, got %lld\n",
+                (long long)(dout * din), (long long)wa->len);
+        return NULL;
+    }
+    double alpha = i642d(alpha_bits);
+    int64_t use_batch = 0;
+    if (xa && alpha > 0.0) {
+        if ((int64_t)xa->len == batch * din && batch > 0) {
+            use_batch = batch;
+        } else {
+            fprintf(stderr, "[ionic/mlx] awq_lowrank: sample is %lld values, "
+                            "expected %lld (batch %lld x din %lld)\n",
+                    (long long)xa->len, (long long)(batch * din),
+                    (long long)batch, (long long)din);
+            return NULL;
+        }
+    }
+
+    /* 1. Per-channel scales. Identity when uncalibrated, so the same code path
+     *    covers both and there is no second quantiser to drift from this one. */
+    double *s = (double *)malloc((size_t)din * sizeof(double));
+    double *ws = (double *)malloc((size_t)(dout * din) * sizeof(double));
+    if (!s || !ws) { free(s); free(ws); return NULL; }
+    for (int64_t j = 0; j < din; j++) s[j] = 1.0;
+    if (use_batch > 0) {
+        const int64_t *xs = (const int64_t *)xa->data;
+        double *xd = (double *)malloc((size_t)(use_batch * din) * sizeof(double));
+        if (!xd) { free(s); free(ws); return NULL; }
+        for (int64_t i = 0; i < use_batch * din; i++) {
+            double d; memcpy(&d, &xs[i], 8);
+            xd[i] = d;
+        }
+        awq_channel_scale(xd, use_batch, din, alpha, s);
+        free(xd);
+    }
+
+    /* 2. W scaled per input channel: ws[row][j] = w[row][j] * s[j].
+     *
+     * Multiply, not divide — and this is the half that has to agree with
+     * `ionic_mlx_awq_scale_input`. AWQ's identity is
+     *
+     *     W x = (W * s)(x / s)
+     *
+     * with s a diagonal matrix, so scaling a column of W up by s_j and dividing
+     * the matching element of x by s_j leaves the product unchanged. This
+     * function does the `* s` half; the caller does the `/ s` half at run time.
+     *
+     * The first version divided here while the input half also divided, so the
+     * pipeline computed W x / s^2: on the bundled example (activations spanning
+     * 0.02 .. 4.0) alpha=0.5 measured 0.091 relative error against alpha=0's
+     * 0.0139 — AWQ made it seven times worse, which is what a scale that does
+     * not cancel looks like. */
+    {
+        const int64_t *src = (const int64_t *)wa->data;
+        for (int64_t row = 0; row < dout; row++) {
+            for (int64_t j = 0; j < din; j++) {
+                double d; memcpy(&d, &src[row * din + j], 8);
+                ws[row * din + j] = d * s[j];
+            }
+        }
+    }
+
+    /* 3. Quantise the scaled matrix with the existing 3-bit path, so there is
+     *    exactly one definition of the packing. */
+    /* The packer takes an Ionic [float64], so build one over `ws`. */
+    IonicArray *packed_in = ionic_array_alloc(dout * din);
+    for (int64_t i = 0; i < dout * din; i++) {
+        ionic_array_push_i64(packed_in, d2i64(ws[i]));
+    }
+    void *triple = ionic_mlx_quantize_3bit(packed_in, dout, din, group);
+    ionic_array_release(packed_in);
+    if (!triple) { free(s); free(ws); return NULL; }
+    IonicArray *t3 = (IonicArray *)triple;
+    if (t3->len != 3) { ionic_array_release(t3); free(s); free(ws); return NULL; }
+    int64_t hc = ((int64_t *)t3->data)[0];
+    int64_t hs = ((int64_t *)t3->data)[1];
+    int64_t hz = ((int64_t *)t3->data)[2];
+
+    /* 4. Read the dequantised scaled matrix back, so the residual is measured
+     *    against what the kernel will actually reconstruct rather than against
+     *    a re-derivation that could disagree with it. */
+    double *ws_dq = (double *)malloc((size_t)(dout * din) * sizeof(double));
+    if (!ws_dq) {
+        ionic_array_release(t3);
+        ionic_mlx_free((void *)(intptr_t)hc);
+        ionic_mlx_free((void *)(intptr_t)hs);
+        ionic_mlx_free((void *)(intptr_t)hz);
+        free(s); free(ws);
+        return NULL;
+    }
+    {
+        void *dq = ionic_mlx_dequantize_3bit((void *)(intptr_t)hc,
+                                             (void *)(intptr_t)hs,
+                                             (void *)(intptr_t)hz,
+                                             dout, din, group);
+        if (!dq) {
+            ionic_array_release(t3);
+            ionic_mlx_free((void *)(intptr_t)hc);
+            ionic_mlx_free((void *)(intptr_t)hs);
+            ionic_mlx_free((void *)(intptr_t)hz);
+            free(s); free(ws); free(ws_dq);
+            return NULL;
+        }
+        IonicArray *dqa = (IonicArray *)dq;
+        for (int64_t i = 0; i < dout * din; i++) {
+            double d; memcpy(&d, &((int64_t *)dqa->data)[i], 8);
+            ws_dq[i] = d;
+        }
+        ionic_array_release(dqa);
+    }
+
+    /* 5. Residual and its truncated SVD. */
+    double *resid = (double *)malloc((size_t)(dout * din) * sizeof(double));
+    double *U = (double *)malloc((size_t)(dout * rank) * sizeof(double));
+    double *V = (double *)malloc((size_t)(din  * rank) * sizeof(double));
+    if (!resid || !U || !V) {
+        ionic_array_release(t3);
+        ionic_mlx_free((void *)(intptr_t)hc);
+        ionic_mlx_free((void *)(intptr_t)hs);
+        ionic_mlx_free((void *)(intptr_t)hz);
+        free(s); free(ws); free(ws_dq); free(resid); free(U); free(V);
+        return NULL;
+    }
+    for (int64_t i = 0; i < dout * din; i++) resid[i] = ws[i] - ws_dq[i];
+    if (lowrank_fit(resid, dout, din, rank, U, V) != 0) {
+        fprintf(stderr, "[ionic/mlx] awq_lowrank: SVD fit failed\n");
+        ionic_array_release(t3);
+        ionic_mlx_free((void *)(intptr_t)hc);
+        ionic_mlx_free((void *)(intptr_t)hs);
+        ionic_mlx_free((void *)(intptr_t)hz);
+        free(s); free(ws); free(ws_dq); free(resid); free(U); free(V);
+        return NULL;
+    }
+
+    /* 6. Hand U, V and s out as f16 tensors. */
+    float *uf = (float *)malloc((size_t)(dout * rank) * sizeof(float));
+    float *vf = (float *)malloc((size_t)(din  * rank) * sizeof(float));
+    float *sf = (float *)malloc((size_t)din * sizeof(float));
+    void *hU = NULL, *hV = NULL, *hS = NULL;
+    if (uf && vf && sf) {
+        for (int64_t i = 0; i < dout * rank; i++) uf[i] = (float)U[i];
+        for (int64_t i = 0; i < din  * rank; i++) vf[i] = (float)V[i];
+        for (int64_t i = 0; i < din; i++)        sf[i] = (float)s[i];
+        mlx_array au = mlx_array_new_data(uf, (int[]){ (int)dout, (int)rank }, 2, MLX_FLOAT32);
+        mlx_array av = mlx_array_new_data(vf, (int[]){ (int)din,  (int)rank }, 2, MLX_FLOAT32);
+        mlx_array as = mlx_array_new_data(sf, (int[]){ (int)din }, 1, MLX_FLOAT32);
+        mlx_array au16 = mlx_array_new(), av16 = mlx_array_new(), as16 = mlx_array_new();
+        int ok = mlx_ck(mlx_astype(&au16, au, MLX_FLOAT16, g_mlx_cpu_stream)) == 0
+              && mlx_ck(mlx_astype(&av16, av, MLX_FLOAT16, g_mlx_cpu_stream)) == 0
+              && mlx_ck(mlx_astype(&as16, as, MLX_FLOAT16, g_mlx_cpu_stream)) == 0;
+        if (ok) {
+            hU = mlx_tensor_new(au16);
+            hV = mlx_tensor_new(av16);
+            hS = mlx_tensor_new(as16);
+        } else {
+            mlx_array_free(au16); mlx_array_free(av16); mlx_array_free(as16);
+        }
+        mlx_array_free(au); mlx_array_free(av); mlx_array_free(as);
+    }
+    free(uf); free(vf); free(sf);
+
+    if (!hU || !hV || !hS) {
+        ionic_array_release(t3);
+        ionic_mlx_free((void *)(intptr_t)hc);
+        ionic_mlx_free((void *)(intptr_t)hs);
+        ionic_mlx_free((void *)(intptr_t)hz);
+        if (hU) ionic_mlx_free(hU);
+        if (hV) ionic_mlx_free(hV);
+        if (hS) ionic_mlx_free(hS);
+        free(s); free(ws); free(ws_dq); free(resid); free(U); free(V);
+        return NULL;
+    }
+
+    IonicArray *out = ionic_array_alloc(6);
+    ionic_array_push_i64(out, hc);
+    ionic_array_push_i64(out, hs);
+    ionic_array_push_i64(out, hz);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hU);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hV);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hS);
+
+    free(s); free(ws); free(ws_dq); free(resid); free(U); free(V);
+    return out;
+}
+
+/* Apply the per-channel inverse scale to an input vector, in place:
+ * x[j] <- x[j] / s[j]. Exposed so an example (or a real decode path with no
+ * LayerNorm to fold into) can do the runtime half of AWQ without reimplementing
+ * the scaling rule. Returns 0 on success. */
+void *ionic_mlx_awq_scale_input(void *x_arr, void *s_tensor) {
+    MlxTensor *ts = mlx_tensor_of(s_tensor);
+    IonicArray *xa = (IonicArray *)x_arr;
+    if (!ts || !xa) return x_arr;
+    if (mlx_ck(mlx_array_eval(ts->a)) != 0) return x_arr;
+    int64_t n = (int64_t)xa->len;
+    if ((int64_t)mlx_array_size(ts->a) != n) {
+        fprintf(stderr, "[ionic/mlx] awq_scale_input: %lld channels vs %lld scales\n",
+                (long long)n, (long long)mlx_array_size(ts->a));
+        return x_arr;
+    }
+    const _Float16 *ps = (const _Float16 *)mlx_array_data_float16(ts->a);
+    if (!ps) return x_arr;
+    int64_t *slots = (int64_t *)xa->data;
+    for (int64_t j = 0; j < n; j++) {
+        double v; memcpy(&v, &slots[j], 8);
+        double sc = (double)ps[j];
+        if (!(fabs(sc) > 1e-12)) sc = 1e-12;
+        slots[j] = d2i64(v / sc);
+    }
+    return x_arr;
+}
+
 #else  /* !IONIC_MLX_ACTIVE — Linux / non-Apple, or MLX not requested */
 
 /* Every MLX entry point exists on every platform so Ionic programs that use
@@ -1535,3 +2604,75 @@ int64_t    ionic_mlx_save_safetensors(void *h, const char *p, const char *k) {
 }
 
 #endif /* IONIC_MLX_ACTIVE */
+
+
+/* ── Fused-kernel API: non-backend stubs ────────────────────────────────────
+ * These exist so a program that uses the custom-kernel entry points still
+ * *links* on a platform without MLX; each reports itself unavailable at run
+ * time. The `ionic_now_ns` half is the deliberate exception — a benchmark
+ * harness has to time correctly on a machine with no GPU, or the "backend
+ * absent" path is unmeasurable.
+ *
+ * NOTE the #if: the real definitions above already exist when the backend is
+ * compiled in, so these are only compiled on the other side. They were
+ * previously unconditional and every Ionic program that linked MLX failed with
+ * "redefinition of ionic_mlx_kernel_new".
+ */
+#if !IONIC_MLX_ACTIVE
+
+static void mlx_kernel_unavailable(void) {
+    static int warned = 0;
+    if (warned) return;
+    warned = 1;
+    fprintf(stderr, "[ionic/mlx] custom Metal kernels need the MLX backend "
+                    "(Apple silicon + mlx-c)\n");
+}
+
+int64_t ionic_mlx_kernel_new(const char *n, const char *i, const char *o,
+                             const char *b, const char *h) {
+    (void)n; (void)i; (void)o; (void)b; (void)h;
+    mlx_kernel_unavailable(); return 0;
+}
+int64_t ionic_mlx_kernel_set_output(void *h, void *sh, int64_t dt) {
+    (void)h; (void)sh; (void)dt; mlx_kernel_unavailable(); return -1;
+}
+void   *ionic_mlx_kernel_apply(void *h, void *t, int64_t g, int64_t tg) {
+    (void)h; (void)t; (void)g; (void)tg; mlx_kernel_unavailable(); return NULL;
+}
+void    ionic_mlx_kernel_free(void *h) { (void)h; }
+int64_t ionic_mlx_eval_many(void *t) {
+    (void)t; mlx_kernel_unavailable(); return -1;
+}
+void   *ionic_mlx_quantize_2bit(void *w, int64_t dout, int64_t din, int64_t g) {
+    (void)w; (void)dout; (void)din; (void)g; mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_dequantize_2bit(void *c, void *s, void *z,
+                                  int64_t dout, int64_t din, int64_t g) {
+    (void)c; (void)s; (void)z; (void)dout; (void)din; (void)g;
+    mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_quantize_3bit(void *w, int64_t dout, int64_t din, int64_t g) {
+    (void)w; (void)dout; (void)din; (void)g; mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_dequantize_3bit(void *c, void *s, void *z,
+                                  int64_t dout, int64_t din, int64_t g) {
+    (void)c; (void)s; (void)z; (void)dout; (void)din; (void)g;
+    mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_quantize_awq_lowrank(void *w, void *xs, int64_t dout,
+                                       int64_t din, int64_t g, int64_t r,
+                                       int64_t b, int64_t a) {
+    (void)w; (void)xs; (void)dout; (void)din; (void)g; (void)r; (void)b; (void)a;
+    mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_awq_scale_input(void *x, void *s) {
+    (void)s; return x;   /* identity: no scales exist without a backend */
+}
+
+#endif /* !IONIC_MLX_ACTIVE */
+
+int64_t ionic_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}

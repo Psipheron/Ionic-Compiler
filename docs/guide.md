@@ -447,7 +447,10 @@ Key points:
   implementation of the pool model, not the model itself.
 - **Nothing computes until you ask.** Ops build a lazy graph; `mlx_eval` runs it,
   and `mlx_to_array` / `mlx_item` evaluate implicitly. Chain many ops and
-  evaluate once.
+  evaluate once. To run a *set* of tensors, use `mlx_eval_many(batch)` — it
+  synchronises the device once for the whole batch instead of once per value,
+  which is the difference between ~0.17 ms and ~0.019 ms per dispatch at
+  2048x512 f16.
 - **No RAII.** Unlike `load_model`, handles are not freed at scope exit — call
   `mlx_free()` (and `mlx_weights_free()` for a safetensors handle).
 - **Errors return NULL, they don't unwind.** A failed op yields a NULL handle and
@@ -472,6 +475,47 @@ The fused kernels a transformer needs are exposed as primitives —
 `mlx_rms_norm`, `mlx_layer_norm`, `mlx_sdpa` (attention), `mlx_rope`. There is
 **no layer stack and no training loop** in the API: those are meant to be
 written in Ionic using these building blocks.
+
+### Quantised weights and your own Metal kernels
+
+Beyond the op-by-op surface, the runtime can pack a weight matrix to 2 or 3 bits
+and hand MLX a Metal kernel *you* wrote as source text, which it compiles once
+and dispatches. This is how a quantised GEMV runs without materialising the
+dequantised matrix:
+
+```ionic
+let q = mlx_quantize_3bit(w, dout, din, 32);        // {codes, scales, zeros}
+let k = mlx_kernel_new("gemv3", "x\nRp\nscales\nzeros", "y",
+                       body, header);               // MSL body, not a signature
+mlx_kernel_set_output(k, [dout], 1);                // 1 = f16
+let y = mlx_kernel_apply(k, [tx, q[0], q[1], q[2]], dout, 128);
+mlx_free(y);
+mlx_kernel_free(k);
+```
+
+`mlx_kernel_new` takes the kernel *body* only — it synthesises the `[[kernel]]`
+signature from the input/output name lists, so `buffer(0..N-1)` are the inputs in
+order and `buffer(N)` is the output. The compile happens once; `apply` is lazy,
+so a throughput loop queues many dispatches and calls `mlx_eval_many(batch)` to
+synchronise once instead of once per dispatch (~0.17 ms vs ~0.019 ms per apply at
+2048x512 f16).
+
+For better accuracy at the same bit width, `mlx_quantize_awq_lowrank` adds
+activation-aware channel scaling and a rank-`rank` residual correction, returning
+six tensors `{codes, scales, zeros, U, V, s}`. AWQ's identity is
+`W x = (W * s)(x / s)`: the quantiser multiplies W's columns by the per-channel
+`s_j`, and `mlx_awq_scale_input(x, s)` divides the input by the same `s_j`, so the
+scale cancels exactly. In a real transformer `s` is folded into the preceding
+norm's weight and the division is free.
+
+`examples/fused_gemv_2bit.ionic` and `examples/fused_gemv_3bit.ionic` are
+complete, self-checking programs that build and run these kernels at 2048x512,
+report effective bits per weight, and measure the alpha=0 vs alpha=0.5 error
+rather than asserting the benefit.
+
+Note that a function takes **at most 8 parameters** — the calling convention
+passes arguments in `X0`..`X7`. The examples pack the quantised representation
+into one `[int64]` and pass it as a single argument for exactly this reason.
 
 ### Which backend gets linked
 

@@ -1,0 +1,549 @@
+// Fused 3-bit quantised GEMV with activation-aware scaling and a rank-32
+// correction, driven from Ionic.
+//
+// This is the shape the Qwen3-Flash MTP head would use, at a size that runs in
+// a second: a weight matrix W (DOUT x DIN) is stored as
+//
+//      W  ≈  dequant(codes, scales, zeros)  +  U @ V^T
+//
+// where `codes` is 3 bits per weight, `scales`/`zeros` are one affine pair per
+// 32 weights, and U (DOUT x 32) / V (DIN x 32) carry what 3 bits cannot
+// represent. The kernel computes `y = (U V^T + dequant(codes)) x` without ever
+// materialising W:
+//
+//      y[row] = sum_g s_g * sum_{k in g} q_k x_k  +  sum_g z_g * sum_{k in g} x_k
+//             + sum_i U[row,i] * (V^T x)[i]
+//
+// `V^T x` is computed once per threadgroup into SRAM rather than once per row.
+//
+// Three things changed from the 2-bit version, and each one is measured below
+// rather than asserted:
+//
+//   1. 3 bits instead of 2. Eight levels per group instead of four cuts the
+//      worst-case rounding step from 1/6 of the group spread to 1/14. The cost
+//      is that 3 bits do not tile a 32-bit word, so the packing is a real bit
+//      stream and an unpack costs a second word read (see the layout note on
+//      `ionic_mlx_quantize_3bit` in src/ionic_runtime_mlx.inc).
+//
+//   2. Rank 32 instead of 8. The residual left by 3-bit rounding is smaller but
+//      no less structured; rank 32 is what makes the 3-bit codes good enough to
+//      ship, which is why the two changes go together.
+//
+//   3. AWQ-style per-input-channel scaling. Not every column of W matters
+//      equally: a column whose activations are always near zero can be
+//      quantised into the ground. `mlx_quantize_awq_lowrank` measures
+//      `s_j = mean(|X[:,j]|)^alpha` over a calibration sample, quantises
+//      W[:,j]*s_j, and fits the low-rank residual of the *scaled* matrix. At
+//      run time the input is divided by s_j and the scale cancels exactly:
+//      y = (W*s)(x/s) = W x. This example passes alpha = 0 and alpha = 0.5 and
+//      prints both end-to-end errors, so the effect is a number on the screen
+//      rather than a claim in a comment.
+//
+// Build:  ./ionic_new examples/fused_gemv_3bit.ionic -o /tmp/fgemv3 && /tmp/fgemv3
+
+let vram = 8589934592;   // 8 GiB pool, so the kernel result can be .toGpu()'d
+
+// Problem size. DIN must be a multiple of GROUP, and GROUP must be a multiple
+// of 32 (32 weights = 96 bits = exactly three words, so only then does a group
+// end on a word boundary). DOUT is a multiple of TG so every threadgroup owns
+// whole rows.
+let DIN   = 512;
+let DOUT  = 2048;
+let RK    = 32;          // rank of the correction term
+let TG    = 128;         // threads per threadgroup
+let GROUP = 32;          // weights per (scale, zero) pair
+let BATCH = 64;          // calibration rows for the AWQ channel scales
+
+// ── Stage 0: the data ────────────────────────────────────────────────────────
+//
+// A deterministic pseudo-random weight matrix and input vector, so the run is
+// reproducible without shipping a checkpoint. Weights are in [-1, 1), which is
+// what a real projection looks like after a per-channel scale.
+
+fn lcg_next(int64 s) -> int64 {
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807;
+}
+
+// A float in [-1, 1) from a 64-bit state.
+fn lcg_unit(int64 s) -> float64 {
+    let u = s >> 11;
+    return int64_to_float64(u) / 9007199254740992.0;   // u / 2^53
+}
+
+fn make_weights(int64 rows, int64 cols, int64 seed) -> [float64] {
+    mut out = [0.0];
+    arr_reset(out);
+    mut s = seed;
+    mut i = 0;
+    while (i < rows * cols) {
+        s = lcg_next(s);
+        push(out, lcg_unit(s) * 2.0 - 1.0);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Per-channel activation magnitude. This is the whole point of the calibration:
+// the columns are spread over two orders of magnitude, so a quantiser that
+// spends its resolution uniformly across them spends most of it on columns that
+// contribute least to the output. `mags[j]` grows linearly with j.
+fn make_mags(int64 cols) -> [float64] {
+    mut out = [0.0];
+    arr_reset(out);
+    mut j = 0;
+    while (j < cols) {
+        push(out, 0.02 + 4.0 * int64_to_float64(j) / int64_to_float64(cols));
+        j = j + 1;
+    }
+    return out;
+}
+
+// `batch` rows of activations, each channel j scaled by mags[j]. Sign is random,
+// magnitude is the channel profile — which is exactly the structure AWQ looks
+// for, and exactly the structure a uniform [-1, 1) draw would hide.
+fn make_activations(int64 batch, int64 cols, int64 seed, [float64] mags) -> [float64] {
+    mut out = [0.0];
+    arr_reset(out);
+    mut s = seed;
+    mut i = 0;
+    while (i < batch) {
+        mut j = 0;
+        while (j < cols) {
+            s = lcg_next(s);
+            push(out, (lcg_unit(s) * 2.0 - 1.0) * mags[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn arr_copy([float64] a) -> [float64] {
+    mut out = [0.0];
+    arr_reset(out);
+    mut i = 0;
+    while (i < len(a)) {
+        push(out, a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ── The fused kernel ─────────────────────────────────────────────────────────
+//
+// Only the *body* is written here: mlx_kernel_new synthesises the signature
+// from the input/output name lists, so buffer(0..5) are x, U, V, Rp, scales,
+// zeros and buffer(6) is y. A full `[[kernel]] void f(...)` signature fails to
+// compile with "function definition is not allowed here".
+//
+// Inputs are f16 except the packed codes: 3-bit weights are lossy already, so
+// carrying the operands as f16 halves the traffic and costs nothing measurable.
+
+fn gemv_kernel_header() -> string {
+    mut h = "#include <metal_stdlib>\n";
+    h = str_concat(h, "using namespace metal;\n");
+    h = str_concat(h, "#define DIN ");
+    h = str_concat(h, int64_to_str(DIN));
+    h = str_concat(h, "\n#define RK ");
+    h = str_concat(h, int64_to_str(RK));
+    h = str_concat(h, "\n#define TG ");
+    h = str_concat(h, int64_to_str(TG));
+    h = str_concat(h, "\n#define GROUP ");
+    h = str_concat(h, int64_to_str(GROUP));
+    h = str_concat(h, "\n#define DOUT ");
+    h = str_concat(h, int64_to_str(DOUT));
+    return str_concat(h, "\n");
+}
+
+fn gemv_kernel_body() -> string {
+    mut b = "";
+    // One threadgroup owns TG consecutive output rows; each lane owns one row.
+    b = str_concat(b, "    constexpr uint WPR = DIN * 3 / 32 + 1;\n");
+    b = str_concat(b, "    constexpr uint NG  = DIN / GROUP;\n");
+    b = str_concat(b, "    threadgroup float vx[RK];\n");
+    b = str_concat(b, "    uint lane = thread_index_in_threadgroup;\n");
+    b = str_concat(b, "    uint row  = threadgroup_position_in_grid.x * TG + lane;\n");
+    b = str_concat(b, "\n");
+    // V^T x, once per threadgroup. Doing this per *row* instead would repeat
+    // DIN*RK work DOUT times.
+    b = str_concat(b, "    if (lane < RK) {\n");
+    b = str_concat(b, "        float acc = 0.0f;\n");
+    b = str_concat(b, "        for (uint d = 0; d < DIN; ++d) {\n");
+    b = str_concat(b, "            acc += float(V[d * RK + lane]) * float(x[d]);\n");
+    b = str_concat(b, "        }\n");
+    b = str_concat(b, "        vx[lane] = acc;\n");
+    b = str_concat(b, "    }\n");
+    b = str_concat(b, "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    b = str_concat(b, "\n");
+    b = str_concat(b, "    if (row >= DOUT) { y[row] = half(0.0f); return; }\n");
+    b = str_concat(b, "    device const uint * crow = Rp + row * WPR;\n");
+    b = str_concat(b, "    float sum = 0.0f;\n");
+    // Walk the row one scale group at a time, so the (scale, zero) pair is read
+    // once per GROUP weights rather than once per weight. `g * DOUT + row` is
+    // the coalesced read: the 32 lanes of a SIMD-group touch 64 contiguous
+    // bytes, and the pair is reused by all GROUP inner steps.
+    b = str_concat(b, "    for (uint g = 0; g < NG; ++g) {\n");
+    b = str_concat(b, "        float s = float(scales[g * DOUT + row]);\n");
+    b = str_concat(b, "        float z = float(zeros [g * DOUT + row]);\n");
+    b = str_concat(b, "        float acc = 0.0f;\n");
+    b = str_concat(b, "        float xs  = 0.0f;\n");
+    b = str_concat(b, "        for (uint k = 0; k < GROUP; ++k) {\n");
+    b = str_concat(b, "            uint i   = g * GROUP + k;\n");
+    b = str_concat(b, "            uint bit = i * 3u;\n");
+    // Codes are a bit stream, not word-aligned: code i starts at bit 3i, which
+    // may straddle a word boundary. Read two consecutive words as one 64-bit
+    // window and shift, exactly as `q3_code_at` does on the host. word+1 is
+    // always in range because every row carries one pad word (WPR = 3*DIN/32+1).
+    b = str_concat(b, "            ulong win = (ulong)crow[bit >> 5]\n");
+    b = str_concat(b, "                      | ((ulong)crow[(bit >> 5) + 1] << 32);\n");
+    b = str_concat(b, "            uint q = (uint)((win >> (bit & 31u)) & 7ul);\n");
+    b = str_concat(b, "            float xv = float(x[i]);\n");
+    b = str_concat(b, "            acc += float(q) * xv;\n");
+    b = str_concat(b, "            xs  += xv;\n");
+    b = str_concat(b, "        }\n");
+    // The affine zero term factors out of the code loop:
+    //   sum_k (q_k s + z) x_k = s * sum_k q_k x_k + z * sum_k x_k
+    b = str_concat(b, "        sum += s * acc + z * xs;\n");
+    b = str_concat(b, "    }\n");
+    // The low-rank repair, from SRAM.
+    b = str_concat(b, "    for (uint i = 0; i < RK; ++i) {\n");
+    b = str_concat(b, "        sum += float(U[row * RK + i]) * vx[i];\n");
+    b = str_concat(b, "    }\n");
+    b = str_concat(b, "    y[row] = half(sum);\n");
+    return b;
+}
+
+// ── Reference paths ──────────────────────────────────────────────────────────
+//
+// Two different questions, so two different references:
+//
+//   `contract_gemv`  does the kernel match the operator it claims to compute?
+//                    This is (dequant(codes) + U V^T) x, from the dequantised
+//                    matrix, and it shares no code with the kernel. A tight
+//                    bound here is the correctness gate.
+//
+//   `dense_gemv`     does the whole pipeline approximate W x? This is the
+//                    original float64 matrix, and it is where AWQ shows up.
+//                    It is a property of the compression, not of the kernel,
+//                    so it gets reported but does not gate.
+
+fn dense_gemv([float64] w, [float64] x, int64 rows, int64 cols) -> [float64] {
+    mut y = [0.0];
+    arr_reset(y);
+    mut r = 0;
+    while (r < rows) {
+        mut acc = 0.0;
+        mut c = 0;
+        while (c < cols) {
+            acc = acc + w[r * cols + c] * x[c];
+            c = c + 1;
+        }
+        push(y, acc);
+        r = r + 1;
+    }
+    return y;
+}
+
+// y = dequant(q[0..2])·x + q[3] (q[4]^T x), the operator the kernel implements.
+//
+// The six tensors travel as one array because the calling convention passes at
+// most eight arguments (the compiler rejects a ninth rather than silently
+// dropping it — see the arity rule in src/semantic/checker.ionic). Packing the
+// quantised representation is also what a real caller does: it is one value, and
+// `mlx_quantize_awq_lowrank` already returns it as one.
+fn contract_gemv([tensor] q, [float64] x, int64 dout, int64 din, int64 rank) -> [float64] {
+    let w_dq = mlx_dequantize_3bit(q[0], q[1], q[2], dout, din, GROUP);
+    let y = dense_gemv(w_dq, x, dout, din);
+
+    let u = mlx_to_array(q[3]);   // DOUT x rank
+    let v = mlx_to_array(q[4]);   // DIN  x rank
+
+    // V^T x, once.
+    mut vtx = [0.0];
+    arr_reset(vtx);
+    mut i = 0;
+    while (i < rank) {
+        mut acc = 0.0;
+        mut c = 0;
+        while (c < din) {
+            acc = acc + v[c * rank + i] * x[c];
+            c = c + 1;
+        }
+        push(vtx, acc);
+        i = i + 1;
+    }
+
+    mut r = 0;
+    while (r < dout) {
+        mut acc = 0.0;
+        i = 0;
+        while (i < rank) {
+            acc = acc + u[r * rank + i] * vtx[i];
+            i = i + 1;
+        }
+        y[r] = y[r] + acc;
+        r = r + 1;
+    }
+    return y;
+}
+
+fn max_abs([float64] a) -> float64 {
+    mut m = 0.0;
+    mut i = 0;
+    while (i < len(a)) {
+        let v = fabs(a[i]);
+        if (v > m) { m = v; }
+        i = i + 1;
+    }
+    return m;
+}
+
+// max |got - want| / max |want|
+fn rel_err([float64] got, [float64] want) -> float64 {
+    mut m = 0.0;
+    mut i = 0;
+    while (i < len(want)) {
+        let d = fabs(got[i] - want[i]);
+        if (d > m) { m = d; }
+        i = i + 1;
+    }
+    let scale = max_abs(want);
+    if (!(scale > 0.0)) { return m; }
+    return m / scale;
+}
+
+fn main() -> int64 {
+    if (mlx_metal_available() == 0) {
+        println("Metal not available; this example needs a GPU.");
+        return 1;
+    }
+
+    println(format("fused 3-bit GEMV: DIN={} DOUT={} rank={} group={}",
+                   int64_to_str(DIN), int64_to_str(DOUT),
+                   int64_to_str(RK), int64_to_str(GROUP)));
+
+    // ── data ────────────────────────────────────────────────────────────────
+    let w      = make_weights(DOUT, DIN, 12345);
+    let mags   = make_mags(DIN);
+    let sample = make_activations(BATCH, DIN, 2024, mags);
+    // The test vector must come from the same channel distribution as the
+    // calibration sample, or AWQ is calibrated for one problem and graded on
+    // another. A different seed, the same profile.
+    let x_raw  = make_activations(1, DIN, 999, mags);
+
+    // What the *uncompressed* answer is. Both pipeline errors are measured
+    // against this.
+    let y_true = dense_gemv(w, x_raw, DOUT, DIN);
+    let y_scale = max_abs(y_true);
+    println(format("activation profile: channel 0 = {}, channel {} = {}",
+                   float64_to_str(mags[0]), int64_to_str(DIN - 1),
+                   float64_to_str(mags[DIN - 1])));
+
+    // ── Stage 1: quantise, both with and without AWQ ─────────────────────────
+    //
+    // alpha = 0 makes every s_j exactly 1.0, so this is plain min/max 3-bit
+    // quantisation and the same code path serves both — there is no second
+    // quantiser to drift from the first.
+    let q_plain = mlx_quantize_awq_lowrank(w, sample, DOUT, DIN, GROUP, RK, BATCH, 0.0);
+    if (len(q_plain) != 6) {
+        println("quantize (alpha=0) failed");
+        return 1;
+    }
+    let q_awq = mlx_quantize_awq_lowrank(w, sample, DOUT, DIN, GROUP, RK, BATCH, 0.5);
+    if (len(q_awq) != 6) {
+        println("quantize (alpha=0.5) failed");
+        return 1;
+    }
+
+    // The AWQ form is the one the kernel runs, so it is the one bound to names.
+    let codes  = q_awq[0];
+    let scales = q_awq[1];
+    let zeros  = q_awq[2];
+    let tu     = q_awq[3];
+    let tv     = q_awq[4];
+    let ts     = q_awq[5];
+
+    // ── Stage 2: the AWQ input half ──────────────────────────────────────────
+    //
+    // y = (W*s)(x/s) = W x, so the input is divided by the same per-channel
+    // scale the weights were multiplied by. In a real transformer s is folded
+    // into the preceding LayerNorm weight and this costs nothing; here there is
+    // no preceding norm, so it is paid explicitly and the timing includes it.
+    //
+    // x_plain stays untouched for the alpha=0 comparison; x_awq is scaled in
+    // place by the runtime, so the scaling rule lives in one place.
+    let x_plain = arr_copy(x_raw);
+    let x_awq   = arr_copy(x_raw);
+    mlx_awq_scale_input(x_awq, ts);
+
+    let codes_nd = mlx_ndim(codes);
+    let codes_d0 = mlx_dim(codes, 0);
+    let codes_d1 = mlx_dim(codes, 1);
+    println(format("codes {}D [{} x {}] uint32, words/row = 3*DIN/32 + 1 (pad)",
+                   int64_to_str(codes_nd), int64_to_str(codes_d0),
+                   int64_to_str(codes_d1)));
+
+    // What the representation actually costs, including the low-rank side
+    // channel. The honest number is effective bits per weight, not the ratio of
+    // the codes alone: a rank-32 correction over 512 input channels is not free.
+    let packed_bytes = codes_d0 * codes_d1 * 4
+                     + mlx_size(scales) * 2 + mlx_size(zeros) * 2
+                     + mlx_size(tu) * 2 + mlx_size(tv) * 2 + mlx_size(ts) * 2;
+    let dense_f16   = DOUT * DIN * 2;
+    let bits_per_w  = float64_to_int64(int64_to_float64(packed_bytes) * 8.0
+                                       * 100.0 / int64_to_float64(DOUT * DIN));
+    println(format("weights: packed {} B, dense f16 {} B, {} bits/weight (x100)",
+                   int64_to_str(packed_bytes), int64_to_str(dense_f16),
+                   int64_to_str(bits_per_w)));
+
+    // ── Stage 3: measure what AWQ bought, on the host ────────────────────────
+    //
+    // Same compression, same kernel contract, different calibration. The only
+    // difference between these two lines is the per-channel scale, so the delta
+    // is attributable to it.
+    let c_plain = awq_contract(q_plain, x_plain);
+    let c_awq   = awq_contract(q_awq,   x_awq);
+    let e_plain = rel_err(c_plain, y_true);
+    let e_awq   = rel_err(c_awq,   y_true);
+    println("");
+    println(format("alpha = 0.0  end-to-end relative error {}", float64_to_str(e_plain)));
+    println(format("alpha = 0.5  end-to-end relative error {}", float64_to_str(e_awq)));
+
+    // ── Stage 4: build and dispatch the kernel ───────────────────────────────
+    let shape_x = [DIN];
+    let tx = mlx_from_array(x_awq, shape_x, 1);   // 1 = f16
+
+    let in_names  = "x\nU\nV\nRp\nscales\nzeros";
+    let out_names = "y";
+    let k = mlx_kernel_new("fused_lr_res_gemv_3bit", in_names, out_names,
+                           gemv_kernel_body(), gemv_kernel_header());
+    if (k == 0) {
+        println("kernel build failed (see the Metal error above)");
+        return 1;
+    }
+
+    let out_shape = [DOUT];
+    let cfg = mlx_kernel_set_output(k, out_shape, 1);   // 1 = f16
+    if (cfg != 0) {
+        println("kernel output config failed");
+        return 1;
+    }
+
+    mut inputs = [0];
+    arr_reset(inputs);
+    push(inputs, tx);
+    push(inputs, tu);
+    push(inputs, tv);
+    push(inputs, codes);
+    push(inputs, scales);
+    push(inputs, zeros);
+
+    // Grid = one thread per output row; threadgroup = TG lanes.
+    let y_h = mlx_kernel_apply(k, inputs, DOUT, TG);
+    // There is no null test for a tensor handle — the type system says a
+    // tensor is never an integer, correctly. Ask the runtime whether the
+    // allocate produced anything instead: a failed dispatch yields a handle
+    // with no elements.
+    if (mlx_size(y_h) != DOUT) {
+        println("kernel dispatch failed");
+        return 1;
+    }
+
+    let y_kernel = mlx_to_array(y_h);
+
+    // ── check against the operator the kernel claims to compute ─────────────
+    let y_ref = contract_gemv(q_awq, x_awq, DOUT, DIN, RK);
+    let err   = rel_err(y_kernel, y_ref);
+    let e_kernel = rel_err(y_kernel, y_true);
+
+    println("");
+    println(format("y[0]  kernel {}  reference {}",
+                   float64_to_str(y_kernel[0]), float64_to_str(y_ref[0])));
+    println(format("max |y|          {}", float64_to_str(y_scale)));
+    println(format("kernel vs contract (relative)  {}", float64_to_str(err)));
+    println(format("kernel vs W x      (relative)  {}", float64_to_str(e_kernel)));
+
+    // ── timing ─────────────────────────────────────────────────────────────
+    // The first dispatch includes the MSL compile, so it is timed separately;
+    // the loop measures the steady-state cost that a decoding step would pay.
+    //
+    // The loop queues BATCH dispatches and then evaluates the whole set with
+    // ONE `mlx_eval_many`. `mlx_kernel_apply` is lazy (it only records a graph
+    // node), so evaluating per dispatch serialises a device round trip per
+    // iteration. Measured at 2048x512 f16, one eval per apply cost 0.17 ms
+    // against a ~0.01 ms transfer floor; batching 64 of them cost 0.019 ms/iter,
+    // a 9x difference that is almost entirely synchronisation.
+    let ITERS = 64;
+    let OBATCH = 64;
+
+    mut t0 = now_ns();
+    let warm = mlx_kernel_apply(k, inputs, DOUT, TG);
+    mlx_eval(warm);
+    let t1 = now_ns();
+
+    mut it = 0;
+    while (it < ITERS) {
+        // One batch: queue every dispatch, then sync once. The batch array is
+        // rebuilt per round because each apply returns a distinct handle; the
+        // *input* descriptor is reused by the runtime, which is where the other
+        // half of the saving is.
+        mut batch: [tensor] = [0];
+        arr_reset(batch);
+        mut j = 0;
+        while (j < OBATCH) {
+            push(batch, mlx_kernel_apply(k, inputs, DOUT, TG));
+            j = j + 1;
+        }
+        mlx_eval_many(batch);
+        j = 0;
+        while (j < len(batch)) {
+            mlx_free(batch[j]);
+            j = j + 1;
+        }
+        it = it + OBATCH;
+    }
+    let t2 = now_ns();
+
+    let cold_ms = int64_to_float64(t1 - t0) / 1000000.0;
+    let hot_ms  = int64_to_float64(t2 - t1) / (int64_to_float64(ITERS) * 1000000.0);
+    let gbs     = int64_to_float64(packed_bytes) / (hot_ms * 1000000.0);
+    let gflops  = int64_to_float64(DOUT * DIN * 2) / (hot_ms * 1000000.0);
+
+    println("");
+    println(format("cold dispatch (compiles MSL) {} ms", float64_to_str(cold_ms)));
+    println(format("steady state                 {} ms/iter", float64_to_str(hot_ms)));
+    println(format("bandwidth                    {} GB/s (packed bytes)",
+                   float64_to_str(gbs)));
+    println(format("throughput                   {} GFLOP/s", float64_to_str(gflops)));
+
+    // ── cleanup ────────────────────────────────────────────────────────────
+    mlx_kernel_free(k);
+    mlx_free(y_h);
+    mlx_free(warm);
+    mlx_free(tx);
+    mlx_free(codes);
+    mlx_free(scales);
+    mlx_free(zeros);
+    mlx_free(tu);
+    mlx_free(tv);
+    mlx_free(ts);
+
+    // The gate is kernel-vs-contract: the kernel either computes the operator
+    // its inputs describe or it does not. The pipeline error is a property of
+    // 3 bits + rank 32 on this data, not of the kernel, so it is reported above
+    // and not asserted here.
+    if (err < 0.02) {
+        println("");
+        println("PASS: fused 3-bit kernel agrees with the dequantised + low-rank reference");
+        return 0;
+    }
+    println("");
+    println("FAIL: fused 3-bit kernel disagrees with the reference");
+    return 1;
+}
+
+// Convenience wrapper so main() reads as two comparable lines. Takes a packed
+// quantised representation plus the matching input vector.
+fn awq_contract([tensor] q, [float64] x) -> [float64] {
+    return contract_gemv(q, x, DOUT, DIN, RK);
+}
