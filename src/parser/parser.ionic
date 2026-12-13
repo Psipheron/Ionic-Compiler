@@ -491,25 +491,56 @@ fn compound_assign_op(int64 k) -> int64 {
     return 0;
 }
 
+// Does the statement starting at `p` assign to the identifier it starts with, so
+// `parse_stmt` should take the lvalue branch rather than the expression branch?
+//
+// The identifier has already been seen. What follows is a *suffix chain*: any run
+// of `.field` and `[expr]` postfixes, then `=` or a compound operator. The chain
+// is what matters, and it is what this used to get wrong: the previous version
+// tested the first postfix in isolation, so
+//
+//     ls[0].c = 99;      // index, then field
+//     a.b[0]  = 1;       // field, then index
+//
+// were not recognised as assignments, `parse_expr` ran instead, and it stopped at
+// the `=` with "expected ';'" — pointing at the operator, nowhere near the
+// lookahead that was too narrow. `parse_lvalue` already loops over DOT and
+// LBRACKET and builds the correct node for both shapes, so the fix is confined
+// to this predicate.
+//
+// `p_peek_kind` returns TOK_EOF past the end, and neither suffix matches that, so
+// a truncated chain falls out of the loop and ends at `false`.
 fn is_assign_ahead(Parser p) -> bool {
-    let k1 = p_peek_kind(p, 1);
-    if (k1 == TOK_EQ) { return true; }
-    if (is_compound_assign(k1)) { return true; }
-    if (k1 == TOK_DOT) {
-        if (p_peek_kind(p, 3) == TOK_EQ) { return true; }
-    }
-    if (k1 == TOK_LBRACKET) {
-        mut i = 2;
-        mut depth = 1;
-        while (depth > 0 && i < 20) {
-            let kk = p_peek_kind(p, i);
-            if (kk == TOK_LBRACKET) { depth = depth + 1; }
-            if (kk == TOK_RBRACKET) { depth = depth - 1; }
-            if (kk == TOK_EOF)      { return false; }
-            i = i + 1;
+    mut i = 1;
+    mut guard = 0;
+    mut scanning = 1;
+    while (scanning == 1 && guard < 128) {
+        guard = guard + 1;
+        let kk = p_peek_kind(p, i);
+        if (kk == TOK_DOT) {
+            i = i + 2;             // `.` then the field name
+        } else {
+            if (kk == TOK_LBRACKET) {
+                // Skip to the matching `]`, honouring nesting: `a[b[0]] = 1`.
+                mut depth = 1;
+                i = i + 1;
+                mut inner = 0;
+                while (depth > 0 && inner < 128) {
+                    let kk2 = p_peek_kind(p, i);
+                    if (kk2 == TOK_LBRACKET) { depth = depth + 1; }
+                    if (kk2 == TOK_RBRACKET) { depth = depth - 1; }
+                    if (kk2 == TOK_EOF) { return false; }
+                    i = i + 1;
+                    inner = inner + 1;
+                }
+            } else {
+                scanning = 0;
+            }
         }
-        if (p_peek_kind(p, i) == TOK_EQ) { return true; }
     }
+    let k = p_peek_kind(p, i);
+    if (k == TOK_EQ) { return true; }
+    if (is_compound_assign(k)) { return true; }
     return false;
 }
 

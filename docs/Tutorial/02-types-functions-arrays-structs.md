@@ -150,6 +150,28 @@ and why `a.len` (field-style) and `len(a)` both work.
 
 Reference: `examples/mastery/02_structs.ionic`.
 
+An array of structs reaches the same fields through a subscript, and the
+subscript is a valid assignment target:
+
+```ionic
+struct P { a: int64, b: int64, c: int64 }
+mut ls: [P] = [P { a: 1, b: 2, c: 3 }];
+println(ls[0].b);      // 2
+ls[0].c = 99;          // field assignment through an element
+```
+
+This was a silent codegen bug until recently: asking the type oracle
+(`ncg_stype_of`) about `ls[0]` returned the empty string, `st_field_offset` had
+no struct to look the field up in and returned `-1`, and the emitter fell back
+to field index 0 — so every field of every element read the *first* one, and
+`ls[0].b`, `ls[0].c` both printed `1`. It could not be fixed by widening a
+checker type code, because `[P]` collapses to the single code `TY_STRUCT` and
+the struct's *name* is not recoverable from it; the name is carried in a
+separate codegen column (`local_arr_stype`) filled from the binding's
+annotation, from a literal's first element, or from an array parameter's type.
+`examples/mastery/02_array_of_structs.ionic` covers all three, and regression
+tests it.
+
 ---
 
 ## 5. Type errors and the tensor hint

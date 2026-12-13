@@ -85,6 +85,7 @@ examples/mastery/01_literals.ionic	ok	0	ok	ok
 examples/mastery/01_print_variants.ionic	ok	0	ok	ok
 examples/mastery/01_ranges.ionic	ok	0	ok	ok
 examples/mastery/01_strings.ionic	ok	0	ok	ok
+examples/mastery/02_array_of_structs.ionic	ok	0	ok	ok
 examples/mastery/02_arrays.ionic	ok	0	ok	ok
 examples/mastery/02_data_bug.ionic	ok	0	ok	ok
 examples/mastery/02_string_array_print.ionic	ok	0	ok	ok

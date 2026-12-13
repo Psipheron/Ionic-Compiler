@@ -135,6 +135,21 @@ nums[0] = 99;              // element assignment
 
 Arrays grow dynamically. Element type is inferred from the first literal.
 
+Elements may be structs, and fields are reachable through a subscript, including
+as an assignment target:
+
+```ionic
+struct P { a: int64, b: int64 }
+mut ps: [P] = [P { a: 1, b: 2 }];
+ps.push(P { a: 3, b: 4 });
+print(int64_to_str(ps[1].b));   // 4
+ps[0].b = 20;                   // field assignment through an element
+```
+
+The element struct type is taken from the binding's annotation, from the first
+element of a literal, or from an array parameter's declared type. See
+`examples/mastery/02_array_of_structs.ionic`.
+
 ---
 
 ## Hardware placement

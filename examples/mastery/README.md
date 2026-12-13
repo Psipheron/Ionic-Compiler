@@ -22,6 +22,9 @@ the self-hosted compiler and prints labelled, deterministic output.
 - `02_structs.ionic` — struct fields mutable under `let` (ex. 02.4)
 - `02_string_array_print.ionic` — printing strings reached through an array
   element or a parameter (ex. 02.5; formerly a `fail/` case)
+- `02_array_of_structs.ionic` — field access and field assignment through an
+  array element, by annotation, literal and parameter (formerly a codegen bug
+  that read field 0 every time)
 - `03_escapes.ionic` — `\e`, `\xHH`, `char_to_str` (ex. 03.2)
 - `03_args.ionic` — CLI argument + exit code (ex. 03.3)
 - `03_file_io.ionic` — `file_write`/`file_read` round trip (ex. 03.4)

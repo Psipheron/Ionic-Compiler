@@ -1,0 +1,59 @@
+// Mastery 02.6 — arrays of structs, and field access through an element.
+//
+// This used to be a live codegen bug, and a silent one: every field of every
+// element read the struct's *first* field. An `[P]` holding
+// P { a: 1, b: 2, c: 3 } printed 1, 1, 1.
+//
+// The cause was a missing case in the codegen type oracle. `ncg_stype_of`
+// answered "what struct is this expression?" for a name, a call, a struct
+// literal and a field — but not for an element load. Asked about `ls[i]` it
+// returned the empty string, so `st_field_offset` had no struct to look the
+// field up in, returned -1, and the emitter used field index 0.
+//
+// It could not be fixed by widening a checker type code, because `[P]`
+// collapses to the single code TY_STRUCT — the *name* is gone. So the element
+// struct name is carried in its own codegen column (`local_arr_stype`),
+// populated from the annotation, from the literal's first element, and from an
+// array parameter's type. This file exercises all three.
+//
+// Run:
+//   ./ionic_new examples/mastery/02_array_of_structs.ionic -o /tmp/a && /tmp/a
+
+struct P { a: int64, b: int64, c: int64 }
+
+// (3) An array *parameter*: parameters never enter the checker's symbol table,
+// so the element name has to be recorded from the declaration.
+fn sum_b([P] xs) -> int64 {
+    mut t = 0;
+    mut i = 0;
+    while (i < len(xs)) { t = t + xs[i].b; i = i + 1; }
+    return t;
+}
+
+fn main() -> int64 {
+    // (1) An annotated binding. The name comes from `[P]`.
+    mut ls: [P] = [P { a: 0, b: 0, c: 0 }];
+    ls.push(P { a: 1, b: 2, c: 3 });
+    ls.push(P { a: 4, b: 5, c: 6 });
+
+    println(str_concat("ls[1].a   = ", int64_to_str(ls[1].a)));   // 1
+    println(str_concat("ls[1].b   = ", int64_to_str(ls[1].b)));   // 2
+    println(str_concat("ls[1].c   = ", int64_to_str(ls[1].c)));   // 3
+    println(str_concat("ls[2].b   = ", int64_to_str(ls[2].b)));   // 5
+
+    // Field assignment through an element: the store path asks the same oracle.
+    ls[0].c = 99;
+    println(str_concat("after ls[0].c = ", int64_to_str(ls[0].c))); // 99
+    println(str_concat("   ... and a  = ", int64_to_str(ls[0].a))); // 0
+
+    // (3) Through a parameter.
+    println(str_concat("sum_b(ls) = ", int64_to_str(sum_b(ls))));  // 7
+
+    // (2) An unannotated literal: `array_lit_elem_ty` reports TY_UNKNOWN for a
+    // struct literal, so the name is taken from the first element instead.
+    let lit = [P { a: 7, b: 8, c: 9 }, P { a: 1, b: 2, c: 3 }];
+    println(str_concat("lit[0].b  = ", int64_to_str(lit[0].b)));   // 8
+    println(str_concat("lit[1].c  = ", int64_to_str(lit[1].c)));   // 3
+
+    return 0;
+}

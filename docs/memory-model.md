@@ -679,6 +679,27 @@ the checker and neither was being asked for:
 A struct- or array-valued field still answers `OTY_OTHER`: the oracle's vocabulary
 is three scalar classes and has no code for an aggregate.
 
+**An element of an array of structs — the same gap one level down.** `ncg_stype_of`
+answered "what struct is this?" for a name, a call, a struct literal and a field
+access, but not for an `ND_INDEX` load. `st_field_offset` then had no struct to
+resolve the field against, returned `-1`, and the emitter fell back to field index
+0 — so every field of every element read the struct's *first* field. A `[P]`
+holding `P { a: 1, b: 2, c: 3 }` printed `1, 1, 1`, on a read and on a store, and
+through an `[P]` parameter as well.
+
+Unlike the element *value* type, this could not be closed by widening a checker
+type code: `[P]` collapses to the single code `TY_STRUCT`, and the struct's *name*
+— which is what `st_field_offset` needs — is not recoverable from a code. So the
+name travels in a codegen column of its own, `local_arr_stype`, written at the
+three places an element's struct type becomes known: a binding's `[P]` annotation,
+the first element of an unannotated array literal, and an `[P]` parameter's
+declared type. `examples/mastery/02_array_of_structs.ionic` covers all three,
+including field assignment through an element (`ls[0].c = 99`).
+
+The lesson is the one this file has already stated twice: a silently wrong field
+is not caught by anything downstream, because the value looks plausible. That is
+why the regression example asserts exact numbers.
+
 **A returned array's element type — the root cause of a whole bug class.** The
 checker's `register_fn_node` stored the return type's `sv` via `node_ty_sv`, which
 only encodes a *named* type. So `-> [string]` recorded `""`, and every call
