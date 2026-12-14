@@ -95,8 +95,21 @@ def rms_norm(x, w, eps):
 
 
 def rope(x, base):
-    """Rotary position embedding, interleaved pairs (the form MLX fast_rope
-    implements for traditional=0). x: [T, n_head, d_head] -> rotated copy.
+    """Rotary position embedding, interleaved pairs. x: [T, n_head, d_head] -> rotated copy.
+
+    This is the form MLX's fast_rope implements when `traditional=1`, NOT
+    `traditional=0` as an earlier version of this comment claimed. Read off
+    mlx/fast.cpp: the `traditional` branch slices with stride 2 starting at
+    offsets 0 and 1, i.e. it rotates the pairs (x[2i], x[2i+1]) — interleaved.
+    The non-traditional branch reshapes to two contiguous halves, which is the
+    GPT-NeoX layout.
+
+    The distinction matters because the two produce different numbers from the
+    same weights, and only one of them is right for a given checkpoint: Qwen and
+    most modern models use the half-split form, so a forward pass hardcoding
+    traditional=1 would silently mis-rotate them. nn_forward in lib/nn.ionic
+    passes 1, which is correct for THIS fixture (the maths here is interleaved)
+    and is checked by scripts/tiny_gpt_check.sh to 5e-6.
 
     Position p rotates the pair (x[2i], x[2i+1]) by angle p * base^(-2i/d)."""
     T, H, D = x.shape
