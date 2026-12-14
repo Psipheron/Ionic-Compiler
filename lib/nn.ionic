@@ -91,8 +91,8 @@ fn nn_linear(tensor x, tensor w) -> tensor {
 /// A quantised projection: the three tensors MLX's `quantize` returns.
 ///
 /// `q` is the packed code matrix, `s` the per-group scales, `b` the per-group
-/// biases. For "mxfp4" there is no bias; pass the same handle as `s` and the op
-/// ignores it, or use `nn_linear_q` and accept the extra read.
+/// biases. This shape assumes "affine", which is the only mode this module
+/// exercises — see the note on `nn_pack`.
 struct NnQMat {
     q: tensor,
     s: tensor,
@@ -106,6 +106,12 @@ struct NnQMat {
 /// fast Metal kernels for power-of-2 widths, so 3- and 6-bit fall back to a
 /// bit-by-bit unpack that measured ~18x slower than 4-bit for the same matrix.
 /// 4 or 8 are the fast choices.
+///
+/// Affine only. MLX also has "mxfp4" and "nvfp4", which carry *two* tensors
+/// (no biases) and, for nvfp4, a global scale — a different handle layout from
+/// `NnQMat`, so supporting them means a second struct and a second linear, not a
+/// flag. Not done; the runtime says the same thing (`ionic_mlx_quantize`'s
+/// comment: "Only affine is exercised by the example and the gate").
 fn nn_pack(tensor w, int64 group, int64 bits) -> NnQMat {
     let t: [tensor] = mlx_quantize(w, group, bits, "affine");
     return NnQMat { q: t[0], s: t[1], b: t[2] };
@@ -125,7 +131,7 @@ fn nn_pack(tensor w, int64 group, int64 bits) -> NnQMat {
 /// mlx/backend/metal/quantized.cpp); with `transpose = 0` on a GEMV-shaped input
 /// it falls through to `qvm`, which measured 2.8x slower for identical work. A
 /// square matrix hides the mistake, because both flags then describe a legal
-/// product. `scripts/qmmtranspose_check.sh` exists to keep this honest.
+/// product. `scripts/packed_parity_check.sh` exists to keep this honest.
 fn nn_linear_q(tensor x, NnQMat w, int64 group, int64 bits) -> tensor {
     return mlx_quantized_matmul(x, w.q, w.s, w.b, 1, group, bits, "affine");
 }
