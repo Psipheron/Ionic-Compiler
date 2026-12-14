@@ -2493,6 +2493,11 @@ fn register_builtins() -> int64 {
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64); bparam(3, TY_INT64);
     register_builtin("mlx_argmax",        3, TY_TENSOR_CPU, "");
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64); bparam(3, TY_INT64);
+    // Partial sort: element `kth` lands in its sorted position with everything
+    // before it <= it. This is top-k *selection*, which is all a MoE router
+    // needs, and it avoids the full argsort that would do strictly more work.
+    register_builtin("mlx_argpartition",  3, TY_TENSOR_CPU, "");
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64); bparam(3, TY_INT64);
     register_builtin("mlx_softmax",       2, TY_TENSOR_CPU, "");
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64);
     register_builtin("mlx_log_softmax",   2, TY_TENSOR_CPU, "");
@@ -2508,6 +2513,11 @@ fn register_builtins() -> int64 {
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64); bparam(3, TY_INT64); bparam(4, TY_INT64);
     register_builtin("mlx_take",          3, TY_TENSOR_CPU, "");
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_ARRAY); bparam(3, TY_INT64);
+    // Gather with a tensor of indices, paired elementwise along `axis`. `take`
+    // cannot do this: it selects whole slices from a flat [int64], while a routed
+    // batch selects different columns per row.
+    register_builtin("mlx_take_along_axis", 3, TY_TENSOR_CPU, "");
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_INT64);
     register_builtin("mlx_concatenate",   3, TY_TENSOR_CPU, "");
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_INT64);
     // NN primitives

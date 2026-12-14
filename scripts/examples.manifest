@@ -70,6 +70,11 @@ examples/math.ionic	ok	0	ok	ok
 # fails to parse the file. Native compiles and runs it. Fixing `+=` in the
 # bootstrap removes this skip; until then it is a real backend gap, not rot.
 examples/mlx_matmul.ionic	ok	1	ok	skip
+# Runs a one-block mixture-of-experts model against a numpy reference in
+# testdata/moe_shape. The Rust bootstrap skips it for the same reason as
+# tiny_gpt.ionic (`lib/nn.ionic` is not a std.* module). The numbers and the
+# routing decision are checked by scripts/moe_shape_check.sh.
+examples/moe_shape.ionic	ok	0	ok	skip
 examples/multitarget_test.ionic	ok	0	ok	ok
 # The Rust bootstrap rejects `let x: [T] = [];` ("declared [NnLayer] but init
 # is [?]"), which lib/nn.ionic uses throughout for its layer and KV-cache

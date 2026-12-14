@@ -3193,6 +3193,7 @@ fn ncg_call(int64 node) -> int64 {
     if (str_eq(callee, "mlx_sum_axis"))        { real_callee = "ionic_mlx_sum_axis"; }
     if (str_eq(callee, "mlx_mean_axis"))       { real_callee = "ionic_mlx_mean_axis"; }
     if (str_eq(callee, "mlx_argmax"))          { real_callee = "ionic_mlx_argmax"; }
+    if (str_eq(callee, "mlx_argpartition"))    { real_callee = "ionic_mlx_argpartition"; }
     if (str_eq(callee, "mlx_softmax"))         { real_callee = "ionic_mlx_softmax"; }
     if (str_eq(callee, "mlx_log_softmax"))     { real_callee = "ionic_mlx_log_softmax"; }
     if (str_eq(callee, "mlx_reshape"))         { real_callee = "ionic_mlx_reshape"; }
@@ -3200,6 +3201,7 @@ fn ncg_call(int64 node) -> int64 {
     if (str_eq(callee, "mlx_astype"))          { real_callee = "ionic_mlx_astype"; }
     if (str_eq(callee, "mlx_slice"))           { real_callee = "ionic_mlx_slice"; }
     if (str_eq(callee, "mlx_take"))            { real_callee = "ionic_mlx_take"; }
+    if (str_eq(callee, "mlx_take_along_axis")) { real_callee = "ionic_mlx_take_along_axis"; }
     if (str_eq(callee, "mlx_concatenate"))     { real_callee = "ionic_mlx_concatenate"; }
     if (str_eq(callee, "mlx_sdpa"))            { real_callee = "ionic_mlx_sdpa"; }
     if (str_eq(callee, "mlx_rms_norm"))        { real_callee = "ionic_mlx_rms_norm"; }

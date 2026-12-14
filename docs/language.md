@@ -706,6 +706,7 @@ Reductions (the `keepdims` argument is `0` or `1`):
 |----------|-------------|
 | `mlx_sum` / `mlx_mean` / `mlx_max` / `mlx_min` `(tensor, int64 keepdims)` | Reduce everything |
 | `mlx_sum_axis` / `mlx_mean_axis` / `mlx_argmax` `(tensor, int64 axis, int64 keepdims)` | Reduce one axis (negative = from end) |
+| `mlx_argpartition(tensor t, int64 kth, int64 axis) -> tensor` | Indices of a partial sort: element `kth` is in its final position, everything before it is `<=` |
 | `mlx_softmax(tensor t, int64 axis) -> tensor` | Softmax |
 | `mlx_log_softmax(tensor t, int64 axis) -> tensor` | `log(softmax(t))` |
 
@@ -717,7 +718,8 @@ Shape manipulation:
 | `mlx_transpose(tensor t, int64[] axes) -> tensor` | Permute dims (`[]` = reverse) |
 | `mlx_astype(tensor t, int64 dtype) -> tensor` | Cast element type |
 | `mlx_slice(tensor t, int64 start, int64 stop, int64 axis) -> tensor` | Half-open slice |
-| `mlx_take(tensor t, int64[] indices, int64 axis) -> tensor` | Gather by index |
+| `mlx_take(tensor t, int64[] indices, int64 axis) -> tensor` | Gather by index (whole slices, one flat index list) |
+| `mlx_take_along_axis(tensor t, tensor indices, int64 axis) -> tensor` | Gather with a *tensor* of indices, paired elementwise along `axis` |
 
 NN primitives (fused Metal kernels — building blocks, not a layer stack):
 

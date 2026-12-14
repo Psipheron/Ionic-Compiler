@@ -641,3 +641,312 @@ fn nn_generate(NnModel m, [NnKv] caches, [int64] prompt, int64 n_gen) -> [int64]
     }
     return out;
 }
+
+// ── Mixture of experts ──────────────────────────────────────────────────────
+//
+// A MoE block replaces the single SwiGLU feed-forward with a *router* that
+// scores every expert for every token and a *sparse* FFN that runs only the
+// top-k experts each token picked. It is the same residual stream and the same
+// attention; only the second half of the block differs.
+//
+// The saving is the whole point: a 128-expert model with top_k 2 does 1/64th of
+// the FFN arithmetic of a dense one of the same total width, so it can carry
+// far more parameters for the same per-token cost. That saving only exists if
+// the expert matmuls are *gathered*, which is why this goes through
+// `mlx_gather_mm` rather than looping over the experts and masking.
+//
+// ## Why the weights are stacked, and in `[E, in, out]`
+//
+// `mlx_gather_mm(x, w, ..., rhs_indices)` takes `w` as `[E, K, N]` — expert
+// outer, then the matmul's own `[K, N]`. That is the transpose of the
+// `[out, in]` a checkpoint ships per expert, so loading has to transpose each
+// expert on the way in. The fixture and `nn_load_moe` both do that, and it is
+// free: `mlx_transpose` with `[0, 2, 1]` is a view.
+//
+// ## Why `x` is `[T, 1, D]` and not `[T, D]`
+//
+// `gather_mm` reads its batch extent off `x`'s *second-to-last* axis, and the
+// output is `indices.shape ++ [x.shape(-2), w.shape(-1)]`. A 2-D `x` of
+// `[T, D]` therefore has no batch extent at all: measured, it multiplied every
+// token by expert 0's matrix and ignored `rhs_indices` entirely, because
+// `x.shape(-2)` is `T` and the whole matrix was reused per index. Feeding
+// `[T, 1, D]` makes the matmul per-token and returns `[T, 1, N]`, which is the
+// shape this module wants anyway.
+
+/// One MoE block's weights: the attention half is identical to `NnLayer`, and
+/// the FFN half is a router plus three stacked expert tensors.
+struct NnMoeLayer {
+    attn_norm: tensor,
+    attn_q: tensor,
+    attn_k: tensor,
+    attn_v: tensor,
+    attn_o: tensor,
+    mlp_norm: tensor,
+    router: tensor,     /// `[E, d]`, the per-expert score projection
+    expert_gate: tensor, /// `[E, n_ff, d]`
+    expert_up: tensor,   /// `[E, n_ff, d]`
+    expert_down: tensor, /// `[E, d, n_ff]`
+}
+
+/// A whole MoE model. `n_expert` and `top_k` live here rather than in
+/// `NnConfig` because they are not part of *every* model: a dense transformer
+/// has no such numbers, and adding them to `NnConfig` would mean every existing
+/// caller had to invent values for fields that do not apply to it.
+struct NnMoeModel {
+    cfg: NnConfig,
+    wte: tensor,
+    lm_head: tensor,
+    final_norm: tensor,
+    layers: [NnMoeLayer],
+    n_expert: int64,
+    top_k: int64,
+}
+
+/// One routing decision per token: `[ids, weights]`, both `[T, top_k]`.
+///
+/// The ids come from `mlx_argpartition` rather than a full argsort. Partitioning
+/// puts the k largest probabilities in the last k slots (unordered among
+/// themselves) for O(E) instead of O(E log E); 128 experts is the width where
+/// that starts to matter, and it costs nothing to do right from the start.
+///
+/// The weights are the *renormalised* top-k probabilities, which is what
+/// Qwen-MoE, Mixtral and Switch all use: after selecting, the chosen experts'
+/// probabilities are rescaled to sum to one, so the FFN contribution has the
+/// same magnitude regardless of how peaked the router was. Skipping the
+/// renormalisation makes a confident router produce a larger residual than a
+/// uncertain one, which is not what a mixture is meant to express.
+///
+/// ## The order within top-k is NOT part of the contract
+///
+/// `argpartition` guarantees only that the selected values sit after everything
+/// not selected; it says nothing about how they are ordered among themselves.
+/// Measured on a 2x6 fixture: `argpartition` returned `[2,3] [5,0]` where a
+/// descending argsort gives `[3,2] [5,0]` — same pairs, different order inside the
+/// pair. Anything reading these must treat each row as a *set*, or sort it first.
+///
+/// Nothing in `nn_moe_ffn_routed` needs an order: each id is paired with its own
+/// weight, both are gathered with the same index tensor, and the scatter-add sums
+/// over the k axis, which is commutative. `scripts/moe_shape_check.sh` sorts each
+/// row before comparing, for the same reason. Sorting here would cost a pass over
+/// every token to produce an order no consumer reads.
+fn nn_router(tensor hn, tensor router, int64 top_k) -> [tensor] {
+    let n_expert = mlx_dim(router, 0);
+    let logits   = nn_linear(hn, router);            // [T, E]
+    let probs    = mlx_softmax(logits, -1);          // [T, E]
+
+    // kth = E - top_k, so the top_k land in slots [E-top_k, E).
+    let part = mlx_argpartition(probs, n_expert - top_k, 1);
+    let ids  = mlx_slice(part, n_expert - top_k, n_expert, 1);   // [T, k]
+    let w    = mlx_take_along_axis(probs, ids, 1);               // [T, k]
+
+    let denom = mlx_sum_axis(w, 1, 1);               // [T, 1]
+    let wn    = mlx_divide(w, denom);                // broadcasts over k
+
+    let out: [tensor] = [];
+    out.push(ids);
+    out.push(wn);
+    return out;
+}
+
+/// Flatten a `[T, k]` tensor of small non-negative integers into an `[int64]`
+/// Ionic array of the *values*.
+///
+/// `mlx_to_array` hands back float64 bit patterns (`d2i64`), and
+/// `mlx_gather_mm`'s index path reads its argument as plain integers — it casts
+/// each slot to int32 and builds a tensor from that. Passing the bit patterns
+/// straight through would index with `0x4000000000000000`-scale garbage. So each
+/// slot is decoded back to a number first, which is the one place this module
+/// has to know about that encoding.
+fn nn_ids_array(tensor ids, int64 n) -> [int64] {
+    let flat = mlx_to_array(mlx_reshape(ids, [n]));
+    let out: [int64] = [];
+    mut i = 0;
+    while (i < n) {
+        out.push(float64_to_int64(flat[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Repeat each of `t` tokens `k` times, giving the row index each routed copy
+/// reads from: `[0,0,...,1,1,...,t-1,t-1,...]`.
+///
+/// `gather_mm` routes a *row* to an expert, so a token with top_k 2 has to appear
+/// twice in the batch — once per chosen expert. Repeating the rows (rather than
+/// sorting tokens by expert and using `segmented_mm`) keeps the token/expert
+/// correspondence positional, which is what makes the scatter-add below a plain
+/// weighted sum over the k axis.
+fn nn_repeat_rows(int64 t, int64 k) -> [int64] {
+    let out: [int64] = [];
+    mut i = 0;
+    while (i < t) {
+        mut j = 0;
+        while (j < k) {
+            out.push(i);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Sparse SwiGLU feed-forward: route each token to its top-k experts, run those
+/// experts only, and sum the weighted results back into one row per token.
+///
+/// Returns `[T, d]`, the same shape `nn_forward`'s dense FFN produces, so the two
+/// are drop-in interchangeable at the residual add.
+fn nn_moe_ffn(tensor x, NnMoeLayer ly, float64 eps, int64 top_k) -> tensor {
+    return nn_moe_ffn_routed(x, ly, eps, top_k)[0];
+}
+
+/// `nn_moe_ffn`, but also returning the routing decision: `[out, ids, weights]`.
+///
+/// The ids and weights are only interesting to a test — a mixture can produce
+/// nearly the same logits through a different pair of experts, so "the logits
+/// agree" does not prove the router agreed. Exposing the decision lets a gate
+/// check it directly instead of inferring it.
+fn nn_moe_ffn_routed(tensor x, NnMoeLayer ly, float64 eps, int64 top_k) -> [tensor] {
+    let t = mlx_dim(x, 0);
+    let d = mlx_dim(x, 1);
+    let k = top_k;
+
+    let hn = nn_rmsnorm(x, ly.mlp_norm, eps);
+
+    let r   = nn_router(hn, ly.router, k);
+    let ids = r[0];                 // [T, k] expert id per (token, slot)
+    let wts = r[1];                 // [T, k] renormalised weight
+
+    // One batch row per (token, expert) pair.
+    let n_r     = t * k;
+    let rows    = nn_repeat_rows(t, k);
+    let flat_id = nn_ids_array(ids, n_r);
+
+    // [T,k,d] -> [T*k, 1, d]: one row per routed copy, so gather_mm treats each
+    // as an independent 1-row matmul.
+    let xr = mlx_reshape(mlx_take(hn, rows, 0), [n_r, 1, d]);
+
+    let gate = nn_silu(mlx_gather_mm(xr, ly.expert_gate, [], flat_id, 0));  // [n_r,1,n_ff]
+    let up   = mlx_gather_mm(xr, ly.expert_up, [], flat_id, 0);
+    let y    = mlx_gather_mm(mlx_multiply(gate, up), ly.expert_down, [], flat_id, 0); // [n_r,1,d]
+
+    // Weighted sum over the k slots of each token.
+    let y3 = mlx_reshape(y, [t, k, d]);
+    let w3 = mlx_reshape(wts, [t, k, 1]);
+    let out = mlx_sum_axis(mlx_multiply(y3, w3), 1, 0);   // [T, d]
+
+    let res: [tensor] = [];
+    res.push(out);
+    res.push(ids);
+    res.push(wts);
+    return res;
+}
+
+/// Load a MoE model, transposing each expert stack into `gather_mm`'s
+/// `[E, K, N]` layout.
+fn nn_load_moe(int64 weights, NnConfig cfg, int64 n_expert, int64 top_k) -> NnMoeModel {
+    let layers: [NnMoeLayer] = [];
+    mut i = 0;
+    while (i < cfg.n_layer) {
+        layers.push(NnMoeLayer {
+            attn_norm: nn_get(weights, nn_layer_key(i, "attn_norm")),
+            attn_q:    nn_get(weights, nn_layer_key(i, "attn_q")),
+            attn_k:    nn_get(weights, nn_layer_key(i, "attn_k")),
+            attn_v:    nn_get(weights, nn_layer_key(i, "attn_v")),
+            attn_o:    nn_get(weights, nn_layer_key(i, "attn_o")),
+            mlp_norm:  nn_get(weights, nn_layer_key(i, "mlp_norm")),
+            router:    nn_get(weights, nn_layer_key(i, "router")),
+            // The checkpoint stores [E, out, in]; gather_mm wants [E, in, out].
+            expert_gate: mlx_transpose(nn_get(weights, nn_layer_key(i, "expert_gate")), [0, 2, 1]),
+            expert_up:   mlx_transpose(nn_get(weights, nn_layer_key(i, "expert_up")),   [0, 2, 1]),
+            expert_down: mlx_transpose(nn_get(weights, nn_layer_key(i, "expert_down")), [0, 2, 1]),
+        });
+        i = i + 1;
+    }
+    return NnMoeModel {
+        cfg: cfg,
+        wte: nn_get(weights, "wte"),
+        lm_head: nn_lm_head(weights, cfg),
+        final_norm: nn_get(weights, "final_norm"),
+        layers: layers,
+        n_expert: n_expert,
+        top_k: top_k,
+    };
+}
+
+/// One block's attention half, added to the residual stream: `[T, d]` in,
+/// `[T, d]` out. Shared by both MoE entry points below so there is one copy of
+/// the q/k/v reshape, the RoPE call and the cache append.
+fn nn_moe_attn(NnMoeModel m, NnMoeLayer ly, [NnKv] caches, int64 i,
+               tensor x, int64 t, int64 pos_start) -> tensor {
+    let h = m.cfg.n_head;
+    let kvh = nn_kv_heads(m.cfg);
+    let d_head = nn_head_dim(m.cfg);
+    let scale = nn_attn_scale(d_head);
+
+    let xn = nn_rmsnorm(x, ly.attn_norm, m.cfg.eps);
+    let q = nn_to_heads(nn_linear(xn, ly.attn_q), t, h, d_head);
+    let k = nn_to_heads(nn_linear(xn, ly.attn_k), t, kvh, d_head);
+    let v = nn_to_heads(nn_linear(xn, ly.attn_v), t, kvh, d_head);
+
+    let qr = mlx_rope(q, d_head, m.cfg.rope_base, m.cfg.rope_traditional, pos_start);
+    let kr = mlx_rope(k, d_head, m.cfg.rope_base, m.cfg.rope_traditional, pos_start);
+
+    caches[i].k = mlx_concatenate(caches[i].k, kr, 2);
+    caches[i].v = mlx_concatenate(caches[i].v, v, 2);
+
+    let attn = mlx_sdpa(qr, caches[i].k, caches[i].v, scale, 1);
+    let ctx = nn_linear(nn_from_heads(attn, t, h, d_head), ly.attn_o);
+    return mlx_add(x, ctx);
+}
+
+/// One MoE forward pass. Structurally `nn_forward` with `nn_moe_ffn` in place of
+/// the dense SwiGLU; the block loop is written out because `NnModel` and
+/// `NnMoeModel` are different structs and Ionic cannot abstract over the
+/// difference. See the note on `nn_forward_q` for the same trade.
+fn nn_forward_moe(NnMoeModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tensor {
+    let r = nn_forward_moe_traced(m, caches, tokens, pos_start);
+    return r[0];
+}
+
+/// `nn_forward_moe`, also returning layer 0's routing decision:
+/// `[logits, ids, weights]`, where ids and weights are `[T, top_k]`.
+///
+/// A gate needs all three. Checking only the logits would accept a router that
+/// chose a *different* pair of experts whenever the mixture happened to sum to
+/// nearly the same value, and that is exactly what a plausible-looking routing
+/// bug looks like. So the decision is surfaced rather than inferred from the
+/// numbers.
+///
+/// Layer 0 is the one reported: a single-layer fixture has only that, and in a
+/// deeper model the later routing depends on layer 0's output, so if layer 0
+/// agrees the rest follows from the same weights.
+///
+/// `nn_forward_moe` delegates here rather than the other way round, so the loop
+/// — including the trace capture — exists exactly once and cannot drift.
+fn nn_forward_moe_traced(NnMoeModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> [tensor] {
+    let t = len(tokens);
+    mut x = mlx_astype(mlx_take(m.wte, tokens, 0), NN_F32);
+
+    // Layer 0 is peeled out of the loop so its routing can be captured without a
+    // trace flag threaded through the rest. The loop below then starts at 1.
+    let ly0 = m.layers[0];
+    let xa0 = nn_moe_attn(m, ly0, caches, 0, x, t, pos_start);
+    let ffn0 = nn_moe_ffn_routed(xa0, ly0, m.cfg.eps, m.top_k);
+    x = mlx_add(xa0, ffn0[0]);
+
+    mut i = 1;
+    while (i < m.cfg.n_layer) {
+        let ly = m.layers[i];
+        let xa = nn_moe_attn(m, ly, caches, i, x, t, pos_start);
+        x = mlx_add(xa, nn_moe_ffn(xa, ly, m.cfg.eps, m.top_k));
+        i = i + 1;
+    }
+
+    let xf = nn_rmsnorm(x, m.final_norm, m.cfg.eps);
+
+    let res: [tensor] = [];
+    res.push(nn_linear(xf, m.lm_head));
+    res.push(ffn0[1]);
+    res.push(ffn0[2]);
+    return res;
+}

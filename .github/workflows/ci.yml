@@ -261,6 +261,30 @@ jobs:
       - name: Qwen-shaped model — GQA, explicit head_dim, untied head, half-split RoPE
         run: ./scripts/qwen_shape_check.sh
 
+      # ── Mixture of experts ────────────────────────────────────────────────
+      # The step above proves the *dense* architecture is right. This one covers
+      # the sparse FFN, which none of the other gates touch: a router scores every
+      # expert, the top-k are selected with `mlx_argpartition`, and those experts
+      # are run through `mlx_gather_mm` while the rest stay untouched.
+      #
+      # Two different failures need catching, so there are two checks:
+      #
+      #   * routing to the wrong experts, and
+      #   * attaching each weight to the wrong expert.
+      #
+      # The second leaves a token's weight *multiset* unchanged and only breaks the
+      # pairing, so the gate compares weights keyed on their expert id rather than
+      # sorted. Verified: swapping the two weights of every token moves the weights
+      # by 9.7e-01 and the logits by 3.5. The fixture's five tokens route to five
+      # different expert pairs, so a router that collapsed to a fixed pair is
+      # caught too (logits off by 5.6).
+      #
+      # The `argpartition` order within top-k is explicitly not part of the
+      # contract; the gate sorts ids per row before comparing, which is documented
+      # on nn_router.
+      - name: Mixture of experts — routing and logits match the numpy reference
+        run: ./scripts/moe_shape_check.sh
+
       # The step between "a model exists on Hugging Face" and "the runner can load
       # it": rewriting model.layers.N.self_attn.q_proj.weight into the flat key
       # layout. Asserts the round trip is bit-identical (a remap moves bytes and

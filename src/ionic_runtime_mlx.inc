@@ -1003,6 +1003,21 @@ void *ionic_mlx_argmax(void *h, int64_t axis, int64_t keepdims) {
     return mlx_tensor_new_at(r, _pool);
 }
 
+/* Partial sort along an axis: element `kth` is in its sorted position and
+ * everything before it is <= it. That is the whole of top-k *selection* — the k
+ * expert indices a router needs — without paying for a full sort of 128 experts.
+ *
+ * Returns indices (int32), same shape as the input, so a caller indexes with
+ * `take`/`slice`. Used by lib/nn.ionic's MoE router; the alternative was a full
+ * argsort, which is strictly more work for the same answer. */
+void *ionic_mlx_argpartition(void *h, int64_t kth, int64_t axis) {
+    ionic_mlx_init();
+    MLX_ARG(h);
+    mlx_array r = mlx_array_new();
+    if (mlx_ck(mlx_argpartition_axis(&r, _a, (int)kth, (int)axis, _s)) != 0) return NULL;
+    return mlx_tensor_new_at(r, _pool);
+}
+
 /* Softmax over an axis — the sampling/logits step of any generator. */
 void *ionic_mlx_softmax(void *h, int64_t axis) {
     ionic_mlx_init();
@@ -1109,6 +1124,30 @@ void *ionic_mlx_slice(void *h, int64_t start, int64_t stop, int64_t axis) {
     if (mlx_ck(mlx_slice(&r, _a, st, (size_t)nd, sp, (size_t)nd, sd, (size_t)nd,
                          _s)) != 0) return NULL;
     return mlx_tensor_new_at(r, _pool);
+}
+
+/* Gather with a *tensor* of indices, broadcast elementwise along `axis`.
+ *
+ * Different from `ionic_mlx_take`, which takes a flat `[int64]` and selects whole
+ * slices. This one pairs index-by-index, so `probs [T,E]` gathered with
+ * `idx [T,K]` on axis 1 yields the `[T,K]` routing weights of the selected
+ * experts — the step a top-k router needs and `take` cannot express, because
+ * each row of a routed batch selects *different* columns.
+ *
+ * Both operands are handles. Index dtype must be an integer type; `argpartition`
+ * already returns int32, so the common path needs no cast. */
+void *ionic_mlx_take_along_axis(void *h, void *idx_h, int64_t axis) {
+    ionic_mlx_init();
+    MlxTensor *a = mlx_tensor_of(h);
+    MlxTensor *ix = mlx_tensor_of(idx_h);
+    if (!a || !ix) return NULL;
+    mlx_array r = mlx_array_new();
+    if (mlx_ck(mlx_take_along_axis(&r, a->a, ix->a, (int)axis,
+                                   pool_stream(a->pool))) != 0) {
+        mlx_array_free(r);
+        return NULL;
+    }
+    return mlx_tensor_new_at(r, a->pool);
 }
 
 /* Gather rows by index along an axis (embedding lookup / token selection). */
@@ -3234,6 +3273,7 @@ void *ionic_mlx_min(void *h, int64_t kd)   { (void)h; (void)kd; mlx_unavailable(
 void *ionic_mlx_sum_axis(void *h, int64_t ax, int64_t kd)  { (void)h;(void)ax;(void)kd; mlx_unavailable(); return NULL; }
 void *ionic_mlx_mean_axis(void *h, int64_t ax, int64_t kd) { (void)h;(void)ax;(void)kd; mlx_unavailable(); return NULL; }
 void *ionic_mlx_argmax(void *h, int64_t ax, int64_t kd)    { (void)h;(void)ax;(void)kd; mlx_unavailable(); return NULL; }
+void *ionic_mlx_argpartition(void *h, int64_t k, int64_t ax) { (void)h;(void)k;(void)ax; mlx_unavailable(); return NULL; }
 void *ionic_mlx_softmax(void *h, int64_t ax)      { (void)h; (void)ax; mlx_unavailable(); return NULL; }
 void *ionic_mlx_log_softmax(void *h, int64_t ax)  { (void)h; (void)ax; mlx_unavailable(); return NULL; }
 
@@ -3243,6 +3283,7 @@ void *ionic_mlx_transpose(void *h, void *axes)  { (void)h; (void)axes; mlx_unava
 void *ionic_mlx_astype(void *h, int64_t dt)     { (void)h; (void)dt; mlx_unavailable(); return NULL; }
 void *ionic_mlx_slice(void *h, int64_t a, int64_t b, int64_t ax) { (void)h;(void)a;(void)b;(void)ax; mlx_unavailable(); return NULL; }
 void *ionic_mlx_take(void *h, void *idx, int64_t ax) { (void)h; (void)idx; (void)ax; mlx_unavailable(); return NULL; }
+void *ionic_mlx_take_along_axis(void *h, void *ix, int64_t ax) { (void)h; (void)ix; (void)ax; mlx_unavailable(); return NULL; }
 
 /* ── NN primitives ────────────────────────────────────────────────────────── */
 void *ionic_mlx_sdpa(void *q, void *k, void *v, int64_t sc, int64_t causal) {

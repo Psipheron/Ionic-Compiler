@@ -1,0 +1,99 @@
+/// Mixture-of-experts end-to-end: a one-block Qwen-shaped MoE model, run against
+/// the numpy reference in testdata/moe_shape.
+///
+/// What this checks that a dense forward pass does not: that the *router* picks
+/// the same experts as the reference, not merely that the logits are close. The
+/// fixture is built so different tokens win different experts — its five tokens
+/// choose {0,3} {2,1} {0,3} {2,1} {0,2} — so a router that always picked the same
+/// two would fail the id comparison while still producing plausible logits.
+///
+/// What it prints
+/// ---------------
+/// Three machine-readable blocks, which scripts/moe_shape_check.sh compares
+/// against expected.txt:
+///
+///     LOGITS <one logit per line>
+///     IDS <one expert id per line>
+///     WEIGHTS <one renormalised weight per line>
+///
+/// The parsing lives in the shell script rather than here because Ionic has no
+/// string split over a multi-character delimiter, and threading the reference
+/// through this program would mean reimplementing one. Emitting the numbers and
+/// comparing them elsewhere is the same division `qwen_shape_check.sh` uses.
+///
+///     let vram = 67108864;             // 64 MiB: ample for a 31 KB fixture
+
+import "../lib/nn.ionic";
+
+fn main() -> int64 {
+    if (mlx_available() == 0) { println("SKIP: MLX backend not compiled in"); return 0; }
+
+    let weights_path = "testdata/moe_shape/weights.safetensors";
+    if (file_exists(weights_path) == 0) {
+        println("moe_shape: fixture missing; run scripts/gen_moe_shape.py");
+        return 1;
+    }
+
+    let cfg = NnConfig {
+        n_layer: 1,
+        n_head: 1,
+        n_embd: 16,
+        n_ff: 32,
+        vocab: 24,
+        eps: 0.00001,
+        rope_base: 10000.0,
+        n_kv_head: 1,
+        head_dim: 16,
+        // `wte` doubles as the output projection, matching the fixture.
+        tie_embeddings: 1,
+        // Half-split RoPE: what Qwen uses, and what the fixture's numpy reference
+        // implements. Passing 1 selects the interleaved form instead and the error
+        // jumps to O(1) — 5.56 on the equivalent qwen_shape check.
+        rope_traditional: 0,
+    };
+
+    let w = mlx_load_safetensors(weights_path);
+    if (mlx_weights_count(w) < 1) {
+        println(str_concat("moe_shape: could not read ", weights_path));
+        return 1;
+    }
+
+    let m      = nn_load_moe(w, cfg, 4, 2);
+    let caches = nn_kv_init(cfg);
+
+    let prompt = [3, 1, 4, 1, 5];
+    let r      = nn_forward_moe_traced(m, caches, prompt, 0);
+    let logits = r[0];
+    let ids    = r[1];
+    let wts    = r[2];
+
+    // One `block value` line per number. A tag on every line rather than one
+    // header per block, because the shell comparison parses the file with awk and a
+    // tagged line needs no state machine on either side.
+    let row = nn_last_logits(logits, len(prompt));
+    mut i = 0;
+    while (i < len(row)) {
+        println(str_concat("LOGITS ", float64_to_str(row[i])));
+        i = i + 1;
+    }
+
+    // Expert ids are integers carried in float32 slots, so they round-trip
+    // exactly through float64_to_int64 (values are 0..3, well inside every
+    // representable range involved).
+    let ia = mlx_to_array(ids);
+    i = 0;
+    while (i < len(ia)) {
+        println(str_concat("IDS ", int64_to_str(float64_to_int64(ia[i]))));
+        i = i + 1;
+    }
+
+    let wa = mlx_to_array(wts);
+    i = 0;
+    while (i < len(wa)) {
+        println(str_concat("WEIGHTS ", float64_to_str(wa[i])));
+        i = i + 1;
+    }
+
+    mlx_weights_free(w);
+    return 0;
+}
