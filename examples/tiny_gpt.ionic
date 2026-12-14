@@ -17,6 +17,11 @@ fn main() -> int64 {
     let cfg = NnConfig {
         n_layer: 2, n_head: 2, n_embd: 16, n_ff: 64,
         vocab: 32, eps: 0.00001, rope_base: 10000.0,
+        // The toy fixture: plain multi-head attention (KV heads == query heads),
+        // head_dim == n_embd/n_head, tied output head, interleaved rotation. All
+        // four are the "0 = derive from n_head / 1 = tied" defaults except the
+        // rotation, which has to be stated.
+        n_kv_head: 0, head_dim: 0, tie_embeddings: 1, rope_traditional: 1,
     };
     let m = nn_load(weights, cfg);
 

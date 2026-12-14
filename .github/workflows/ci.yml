@@ -243,6 +243,33 @@ jobs:
       - name: Packed weights — forward pass matches the dense reference
         run: ./scripts/packed_parity_check.sh
 
+      # ── A checkpoint shaped like a real one ──────────────────────────────
+      # Everything above tests the architecture lib/nn.ionic grew up on: plain
+      # multi-head attention, head_dim == n_embd/n_head, a tied output head, and
+      # interleaved RoPE. Every one of those is a way the toy is easier than a
+      # Qwen checkpoint, and a runner handling only them looks correct while being
+      # wrong on every modern model.
+      #
+      # This step pins the four differences — GQA (4 query heads / 2 KV heads),
+      # head_dim 32 where n_embd/n_head is 24, a separate lm_head, half-split RoPE
+      # — against a second numpy reference, and compares ALL 48 logits rather than
+      # the argmax. None of the four throws when wrong: the tensors keep their
+      # shape and the numbers stay plausible.
+      #
+      # Verified to fail on each, in turn, by reverting one at a time; the RoPE
+      # flag alone shifts logits by 5.6 and the tied-head mistake by 9.0.
+      - name: Qwen-shaped model — GQA, explicit head_dim, untied head, half-split RoPE
+        run: ./scripts/qwen_shape_check.sh
+
+      # The step between "a model exists on Hugging Face" and "the runner can load
+      # it": rewriting model.layers.N.self_attn.q_proj.weight into the flat key
+      # layout. Asserts the round trip is bit-identical (a remap moves bytes and
+      # changes no arithmetic), and that a checkpoint carrying tensors the runner
+      # cannot use is refused rather than silently stripped — that is how you find
+      # out a model needs an attention bias or a rotary table.
+      - name: HF checkpoint remap — lossless, and refuses what it cannot represent
+        run: ./scripts/hf_remap_check.sh
+
       # ── Float literals: exponent notation, on both backends ──────────────
       # `1e9` lexed as the integer `1` followed by the identifier `e9` on BOTH
       # backends, so `1e-9` — a perfectly ordinary decay constant — could not be

@@ -1,0 +1,21 @@
+{
+  "n_layer": 2,
+  "n_head": 4,
+  "n_kv_head": 2,
+  "n_embd": 96,
+  "head_dim": 32,
+  "n_ff": 128,
+  "vocab": 48,
+  "n_ctx": 16,
+  "eps": 1e-05,
+  "rope_base": 10000.0,
+  "tie_embeddings": false,
+  "rope_traditional": false,
+  "prompt": [
+    3,
+    11,
+    7,
+    29
+  ],
+  "n_generate": 6
+}

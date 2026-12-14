@@ -44,6 +44,7 @@ fn pq_logit_error(int64 bits) -> float64 {
     let cfg = NnConfig {
         n_layer: L, n_head: H, n_embd: D, n_ff: FF,
         vocab: V, eps: 0.00001, rope_base: 10000.0,
+        n_kv_head: 0, head_dim: 0, tie_embeddings: 1, rope_traditional: 1,
     };
 
     // Seeded-free but deterministic enough: mlx_random_uniform with a fixed
@@ -68,7 +69,10 @@ fn pq_logit_error(int64 bits) -> float64 {
         });
         i = i + 1;
     }
-    let dm = NnModel { cfg: cfg, wte: wte, final_norm: fnorm, layers: layers };
+    // Tied head: lm_head aliases wte, which is the toy architecture's layout.
+    let dm = NnModel {
+        cfg: cfg, wte: wte, lm_head: wte, final_norm: fnorm, layers: layers,
+    };
 
     let qlayers: [NnQLayer] = [];
     mut j = 0;
@@ -88,7 +92,7 @@ fn pq_logit_error(int64 bits) -> float64 {
         j = j + 1;
     }
     let qm = NnQModel {
-        cfg: cfg, wte: wte, final_norm: fnorm,
+        cfg: cfg, wte: wte, lm_head: wte, final_norm: fnorm,
         layers: qlayers, group: 32, bits: bits,
     };
 

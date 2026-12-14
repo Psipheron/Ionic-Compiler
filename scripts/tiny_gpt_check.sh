@@ -110,6 +110,7 @@ fn main() -> int64 {
     let cfg = NnConfig {
         n_layer: 2, n_head: 2, n_embd: 16, n_ff: 64,
         vocab: 32, eps: 0.00001, rope_base: 10000.0,
+        n_kv_head: 0, head_dim: 0, tie_embeddings: 1, rope_traditional: 1,
     };
     let m = nn_load(w, cfg);
     let caches = nn_kv_init(cfg);

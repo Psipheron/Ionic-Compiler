@@ -160,6 +160,28 @@ fn nn_softmax(tensor x) -> tensor {
 
 /// Hyper-parameters, matching config.json. Kept as a plain struct rather than a
 /// class: Ionic structs are value types and this one is small.
+///
+/// The last four fields exist because a real checkpoint is not shaped like the
+/// toy one this module grew up on. They default to the toy's values in
+/// `nn_config_toy`, so existing callers keep working:
+///
+///   * `n_kv_head` — grouped-query attention. Real models use fewer key/value
+///     heads than query heads (Qwen2.5-7B: 28 query, 4 KV). `0` means "same as
+///     n_head", i.e. plain multi-head attention.
+///
+///   * `head_dim` — the per-head width. Qwen2.5-7B has n_embd 3584 with 28
+///     heads, so head_dim is 128, not 3584/28 = 128 exactly here but NOT in
+///     general (Qwen2.5-1.5B: 1536/12 = 128, fine; Qwen3-4B: 2560/32 = 80 but
+///     head_dim is 128). `0` means "n_embd / n_head".
+///
+///   * `tie_embeddings` — 1 when the LM head is the embedding matrix, 0 when
+///     the checkpoint ships a separate `lm_head`. Qwen2.5 sets
+///     `tie_word_embeddings: false`, so a runner that assumes tying produces
+///     wrong logits on it.
+///
+///   * `rope_traditional` — 1 for the interleaved rotation, 0 for the half-split
+///     (GPT-NeoX) form. Qwen and most modern models use 0; the toy fixture uses
+///     1. Getting this wrong is silent and produces plausible garbage.
 struct NnConfig {
     n_layer: int64,
     n_head: int64,
@@ -168,6 +190,22 @@ struct NnConfig {
     vocab: int64,
     eps: float64,
     rope_base: float64,
+    n_kv_head: int64,
+    head_dim: int64,
+    tie_embeddings: int64,
+    rope_traditional: int64,
+}
+
+/// Effective key/value head count: `n_kv_head` when set, else `n_head`.
+fn nn_kv_heads(NnConfig cfg) -> int64 {
+    if (cfg.n_kv_head <= 0) { return cfg.n_head; }
+    return cfg.n_kv_head;
+}
+
+/// Effective per-head width: `head_dim` when set, else `n_embd / n_head`.
+fn nn_head_dim(NnConfig cfg) -> int64 {
+    if (cfg.head_dim <= 0) { return cfg.n_embd / cfg.n_head; }
+    return cfg.head_dim;
 }
 
 /// One transformer block's weights. Separated from `NnModel` so the layer loop
@@ -185,9 +223,16 @@ struct NnLayer {
 }
 
 /// A whole model: config + embedding + final norm + the blocks.
+///
+/// `lm_head` is `[vocab, n_embd]`, the output projection. When
+/// `cfg.tie_embeddings` is 1 it is the same tensor as `wte` and is never read;
+/// when 0 the checkpoint's separate `lm_head` is used. Both cases are legal, and
+/// which one applies is a property of the checkpoint (Qwen2.5 says
+/// `tie_word_embeddings: false`).
 struct NnModel {
     cfg: NnConfig,
     wte: tensor,
+    lm_head: tensor,
     final_norm: tensor,
     layers: [NnLayer],
 }
@@ -219,6 +264,7 @@ struct NnQLayer {
 struct NnQModel {
     cfg: NnConfig,
     wte: tensor,
+    lm_head: tensor,
     final_norm: tensor,
     layers: [NnQLayer],
     group: int64,
@@ -251,6 +297,19 @@ fn nn_get(int64 weights, string key) -> tensor {
     return mlx_weights_get(weights, key);
 }
 
+/// Resolve the output projection.
+///
+/// A tied checkpoint has no `lm_head` key, and asking for one yields a null
+/// handle that only fails later at the matmul. So the tied case returns the
+/// embedding tensor itself, and the untied case reads the real key. Whether a
+/// checkpoint ties is in its config (`tie_word_embeddings`), which the caller is
+/// responsible for having read correctly — guessing it here would be a silent
+/// wrong answer instead of a loud missing key.
+fn nn_lm_head(int64 weights, NnConfig cfg) -> tensor {
+    if (cfg.tie_embeddings == 1) { return nn_get(weights, "wte"); }
+    return nn_get(weights, "lm_head");
+}
+
 /// Load a model from an already-opened safetensors handle and a config.
 fn nn_load(int64 weights, NnConfig cfg) -> NnModel {
     let layers: [NnLayer] = [];
@@ -272,6 +331,7 @@ fn nn_load(int64 weights, NnConfig cfg) -> NnModel {
     return NnModel {
         cfg: cfg,
         wte: nn_get(weights, "wte"),
+        lm_head: nn_lm_head(weights, cfg),
         final_norm: nn_get(weights, "final_norm"),
         layers: layers,
     };
@@ -314,6 +374,7 @@ fn nn_load_q(int64 weights, NnConfig cfg, int64 group, int64 bits) -> NnQModel {
     return NnQModel {
         cfg: cfg,
         wte: nn_get(weights, "wte"),
+        lm_head: nn_lm_head(weights, cfg),
         final_norm: nn_get(weights, "final_norm"),
         layers: layers,
         group: group,
@@ -326,12 +387,13 @@ fn nn_load_q(int64 weights, NnConfig cfg, int64 group, int64 bits) -> NnQModel {
 /// length is for. MLX accepts a 0-length concat dimension.
 fn nn_kv_init(NnConfig cfg) -> [NnKv] {
     let caches: [NnKv] = [];
-    let d_head = cfg.n_embd / cfg.n_head;
+    let kvh = nn_kv_heads(cfg);
+    let d_head = nn_head_dim(cfg);
     mut i = 0;
     while (i < cfg.n_layer) {
         caches.push(NnKv {
-            k: mlx_zeros([1, cfg.n_head, 0, d_head], NN_F32),
-            v: mlx_zeros([1, cfg.n_head, 0, d_head], NN_F32),
+            k: mlx_zeros([1, kvh, 0, d_head], NN_F32),
+            v: mlx_zeros([1, kvh, 0, d_head], NN_F32),
         });
         i = i + 1;
     }
@@ -394,8 +456,8 @@ fn nn_from_heads(tensor x, int64 t, int64 h, int64 d) -> tensor {
 fn nn_forward(NnModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tensor {
     let t = len(tokens);
     let h = m.cfg.n_head;
-    let d = m.cfg.n_embd;
-    let d_head = d / h;
+    let kvh = nn_kv_heads(m.cfg);
+    let d_head = nn_head_dim(m.cfg);
     let scale = nn_attn_scale(d_head);
 
     // Embedding lookup, then an explicit copy to float32. The embedding table
@@ -408,16 +470,23 @@ fn nn_forward(NnModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tens
         let ly = m.layers[i];
 
         // ── Attention ───────────────────────────────────────────────────────
+        //
+        // q is reshaped by the full head count and k/v by the KV head count.
+        // They differ under grouped-query attention, and that asymmetry is the
+        // whole point of GQA: `mlx_sdpa` broadcasts the smaller KV head axis up
+        // to the query count, so each group of query heads shares one KV head.
+        // Verified: a [1,12,1,8] query against [1,2,5,8] KV returns [1,12,1,8].
         let xn = nn_rmsnorm(x, ly.attn_norm, m.cfg.eps);
         let q = nn_to_heads(nn_linear(xn, ly.attn_q), t, h, d_head);
-        let k = nn_to_heads(nn_linear(xn, ly.attn_k), t, h, d_head);
-        let v = nn_to_heads(nn_linear(xn, ly.attn_v), t, h, d_head);
+        let k = nn_to_heads(nn_linear(xn, ly.attn_k), t, kvh, d_head);
+        let v = nn_to_heads(nn_linear(xn, ly.attn_v), t, kvh, d_head);
 
         // RoPE on q and k only, never v: v is what gets mixed, so rotating it
-        // would rotate the values rather than the addressing. `traditional=1`
-        // is the interleaved layout — see the header note.
-        let qr = mlx_rope(q, d_head, m.cfg.rope_base, 1, pos_start);
-        let kr = mlx_rope(k, d_head, m.cfg.rope_base, 1, pos_start);
+        // would rotate the values rather than the addressing. The layout is the
+        // config's business (1 = interleaved, 0 = half-split); hardcoding it
+        // silently mis-rotates any model that uses the other one.
+        let qr = mlx_rope(q, d_head, m.cfg.rope_base, m.cfg.rope_traditional, pos_start);
+        let kr = mlx_rope(k, d_head, m.cfg.rope_base, m.cfg.rope_traditional, pos_start);
 
         // Append to the cache. Axis 2 is time. Mutating the struct array element
         // is what makes the cache persist across calls.
@@ -440,11 +509,10 @@ fn nn_forward(NnModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tens
         i = i + 1;
     }
 
-    // Final norm, then the tied LM head: logits = x @ wteᵀ. Weight tying means
-    // there is no separate output matrix to load, and it is why `wte` appears
-    // twice in this function.
+    // Final norm, then the output projection. `lm_head` aliases `wte` when the
+    // checkpoint ties them, so this one line covers both layouts.
     let xf = nn_rmsnorm(x, m.final_norm, m.cfg.eps);
-    return nn_linear(xf, m.wte);
+    return nn_linear(xf, m.lm_head);
 }
 
 /// The packed counterpart of `nn_forward`. Same equations, same KV-cache
@@ -459,8 +527,8 @@ fn nn_forward(NnModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tens
 fn nn_forward_q(NnQModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tensor {
     let t = len(tokens);
     let h = m.cfg.n_head;
-    let d = m.cfg.n_embd;
-    let d_head = d / h;
+    let kvh = nn_kv_heads(m.cfg);
+    let d_head = nn_head_dim(m.cfg);
     let scale = nn_attn_scale(d_head);
 
     mut x = mlx_astype(mlx_take(m.wte, tokens, 0), NN_F32);
@@ -471,11 +539,11 @@ fn nn_forward_q(NnQModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> t
 
         let xn = nn_rmsnorm(x, ly.attn_norm, m.cfg.eps);
         let q = nn_to_heads(nn_linear_q(xn, ly.attn_q, m.group, m.bits), t, h, d_head);
-        let k = nn_to_heads(nn_linear_q(xn, ly.attn_k, m.group, m.bits), t, h, d_head);
-        let v = nn_to_heads(nn_linear_q(xn, ly.attn_v, m.group, m.bits), t, h, d_head);
+        let k = nn_to_heads(nn_linear_q(xn, ly.attn_k, m.group, m.bits), t, kvh, d_head);
+        let v = nn_to_heads(nn_linear_q(xn, ly.attn_v, m.group, m.bits), t, kvh, d_head);
 
-        let qr = mlx_rope(q, d_head, m.cfg.rope_base, 1, pos_start);
-        let kr = mlx_rope(k, d_head, m.cfg.rope_base, 1, pos_start);
+        let qr = mlx_rope(q, d_head, m.cfg.rope_base, m.cfg.rope_traditional, pos_start);
+        let kr = mlx_rope(k, d_head, m.cfg.rope_base, m.cfg.rope_traditional, pos_start);
 
         caches[i].k = mlx_concatenate(caches[i].k, kr, 2);
         caches[i].v = mlx_concatenate(caches[i].v, v, 2);
@@ -492,10 +560,12 @@ fn nn_forward_q(NnQModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> t
         i = i + 1;
     }
 
-    // The LM head is the embedding matrix, which is dense — weight tying means
-    // there is nothing packed to read here.
+    // The output projection is kept dense: it is read once per token as a
+    // matmul against a [vocab, n_embd] matrix, and packing it would put the
+    // quantiser's error directly into the logits every step for a saving that
+    // only matters at large vocab. Same handle-alias rule as the dense path.
     let xf = nn_rmsnorm(x, m.final_norm, m.cfg.eps);
-    return nn_linear(xf, m.wte);
+    return nn_linear(xf, m.lm_head);
 }
 
 /// Greedy-argmax over one row of logits. Scanning in Ionic rather than calling

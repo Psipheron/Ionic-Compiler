@@ -76,6 +76,12 @@ examples/multitarget_test.ionic	ok	0	ok	ok
 # arrays. Same gap as tiny_gpt.ionic and mlx_matmul.ionic; the native backend
 # compiles and runs it.
 examples/packed_parity.ionic	ok	0	ok	skip
+# Runs a Qwen-shaped checkpoint (GQA, explicit head_dim, untied lm_head,
+# half-split RoPE). The Rust bootstrap skips it for the same reason as
+# tiny_gpt.ionic: `lib/nn.ionic` is not a std.* module and the bootstrap does not
+# resolve a `../lib/` path import. The numbers are checked by
+# scripts/qwen_shape_check.sh, which runs where mlx-c exists.
+examples/qwen_shape.ionic	ok	0	ok	skip
 examples/rss_churn.ionic	ok	0	ok	ok
 examples/rss_churn_let.ionic	ok	0	ok	ok
 examples/showcase.ionic	ok	0	ok	ok
