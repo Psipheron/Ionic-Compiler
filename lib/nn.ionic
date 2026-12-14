@@ -88,6 +88,48 @@ fn nn_linear(tensor x, tensor w) -> tensor {
     return mlx_matmul(x, mlx_transpose(w, [1, 0]));
 }
 
+/// A quantised projection: the three tensors MLX's `quantize` returns.
+///
+/// `q` is the packed code matrix, `s` the per-group scales, `b` the per-group
+/// biases. For "mxfp4" there is no bias; pass the same handle as `s` and the op
+/// ignores it, or use `nn_linear_q` and accept the extra read.
+struct NnQMat {
+    q: tensor,
+    s: tensor,
+    b: tensor,
+}
+
+/// Pack a dense `[out, in]` projection into MLX's affine format.
+///
+/// `group` must be 32, 64 or 128 (MLX's constraint). `bits` must be 1-6 or 8;
+/// 7 is rejected. Do not reach for 3 or 5 expecting a speed win: MLX only has
+/// fast Metal kernels for power-of-2 widths, so 3- and 6-bit fall back to a
+/// bit-by-bit unpack that measured ~18x slower than 4-bit for the same matrix.
+/// 4 or 8 are the fast choices.
+fn nn_pack(tensor w, int64 group, int64 bits) -> NnQMat {
+    let t: [tensor] = mlx_quantize(w, group, bits, "affine");
+    return NnQMat { q: t[0], s: t[1], b: t[2] };
+}
+
+/// Packed linear: `x @ w^T`, reading the 4-bit weights directly.
+///
+/// This is the call that makes a quantised checkpoint worth having. The dense
+/// `nn_linear` above streams 16 bits per weight on every decode step; this
+/// streams 4 and never materialises the dequantised matrix.
+///
+/// `transpose` is 1 because the packed matrix is `[out, in]` — the layout a
+/// checkpoint uses — and qmm then computes `x @ wᵀ` directly.
+///
+/// That flag is NOT cosmetic. MLX's Metal backend dispatches its fast qmv/qmm
+/// kernels only when `transpose_` is true (`QuantizedMatmul::eval_gpu` in
+/// mlx/backend/metal/quantized.cpp); with `transpose = 0` on a GEMV-shaped input
+/// it falls through to `qvm`, which measured 2.8x slower for identical work. A
+/// square matrix hides the mistake, because both flags then describe a legal
+/// product. `scripts/qmmtranspose_check.sh` exists to keep this honest.
+fn nn_linear_q(tensor x, NnQMat w, int64 group, int64 bits) -> tensor {
+    return mlx_quantized_matmul(x, w.q, w.s, w.b, 1, group, bits, "affine");
+}
+
 /// SiLU (a.k.a. swish): x * sigmoid(x) = x / (1 + e^-x).
 ///
 /// Composed from primitives on purpose — MLX has no `mlx_silu`, and the three
@@ -144,6 +186,39 @@ struct NnModel {
     layers: [NnLayer],
 }
 
+/// One transformer block with its projections packed.
+///
+/// Parallel to `NnLayer` rather than replacing it: the norms and the embedding
+/// stay dense (they are read once per step and are tiny), while the five matmuls
+/// per block — which stream the actual weight mass — read 4 bits instead of 16.
+struct NnQLayer {
+    attn_norm: tensor,
+    attn_q: NnQMat,
+    attn_k: NnQMat,
+    attn_v: NnQMat,
+    attn_o: NnQMat,
+    mlp_norm: tensor,
+    mlp_gate: NnQMat,
+    mlp_up: NnQMat,
+    mlp_down: NnQMat,
+}
+
+/// A model whose projections are packed, plus the parameters needed to read
+/// them back.
+///
+/// `group` and `bits` are the quantisation parameters shared by every projection.
+/// MLX stores them per matrix but a checkpoint uses one group size and bit width
+/// throughout, so carrying them once here is what keeps `nn_linear_q` from
+/// needing nine extra arguments.
+struct NnQModel {
+    cfg: NnConfig,
+    wte: tensor,
+    final_norm: tensor,
+    layers: [NnQLayer],
+    group: int64,
+    bits: int64,
+}
+
 /// Per-layer attention state, one per block. This is the KV cache: `k` and `v`
 /// grow by one position each decode step, which is what makes generation O(T)
 /// per token rather than O(T^2).
@@ -193,6 +268,50 @@ fn nn_load(int64 weights, NnConfig cfg) -> NnModel {
         wte: nn_get(weights, "wte"),
         final_norm: nn_get(weights, "final_norm"),
         layers: layers,
+    };
+}
+
+/// Build a packed model from an already-opened safetensors handle.
+///
+/// Every projection is packed on the way in, once, from the dense f16/f32
+/// tensors the loader hands back. The norms and the embedding are kept dense:
+/// they are small (a norm is `[d]`, and the embedding is read once per step as a
+/// row lookup rather than a matmul), so packing them would cost decode accuracy
+/// for no bandwidth saving.
+///
+/// Note that the *dense* projections this reads are still resident: they belong
+/// to the weights handle and `mlx_weights_get` returns a borrowed reference, so
+/// freeing them here would corrupt the dict for every later caller. That means
+/// peak memory during load is roughly dense + packed. For a checkpoint that is
+/// already stored quantised, the right fix is to read `scales`/`biases` straight
+/// from the file rather than dequantising and re-quantising — that path needs a
+/// key remap (see the note at the top) and is not implemented here.
+fn nn_load_q(int64 weights, NnConfig cfg, int64 group, int64 bits) -> NnQModel {
+    let layers: [NnQLayer] = [];
+    mut i = 0;
+    while (i < cfg.n_layer) {
+        let q  = nn_pack(nn_get(weights, nn_layer_key(i, "attn_q")), group, bits);
+        let k  = nn_pack(nn_get(weights, nn_layer_key(i, "attn_k")), group, bits);
+        let v  = nn_pack(nn_get(weights, nn_layer_key(i, "attn_v")), group, bits);
+        let o  = nn_pack(nn_get(weights, nn_layer_key(i, "attn_o")), group, bits);
+        let g  = nn_pack(nn_get(weights, nn_layer_key(i, "mlp_gate")), group, bits);
+        let u  = nn_pack(nn_get(weights, nn_layer_key(i, "mlp_up")), group, bits);
+        let dn = nn_pack(nn_get(weights, nn_layer_key(i, "mlp_down")), group, bits);
+        layers.push(NnQLayer {
+            attn_norm: nn_get(weights, nn_layer_key(i, "attn_norm")),
+            attn_q: q, attn_k: k, attn_v: v, attn_o: o,
+            mlp_norm:  nn_get(weights, nn_layer_key(i, "mlp_norm")),
+            mlp_gate: g, mlp_up: u, mlp_down: dn,
+        });
+        i = i + 1;
+    }
+    return NnQModel {
+        cfg: cfg,
+        wte: nn_get(weights, "wte"),
+        final_norm: nn_get(weights, "final_norm"),
+        layers: layers,
+        group: group,
+        bits: bits,
     };
 }
 
@@ -322,6 +441,57 @@ fn nn_forward(NnModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tens
     return nn_linear(xf, m.wte);
 }
 
+/// The packed counterpart of `nn_forward`. Same equations, same KV-cache
+/// handling; the only difference is that the nine projections per block read
+/// from the packed weights.
+///
+/// Kept as a separate function rather than a flag on `nn_forward` because the
+/// two weight types are different structs — `NnModel` holds `tensor` projections
+/// and `NnQModel` holds `NnQMat` ones — and Ionic has no sum type to unify them.
+/// Duplicating the body is the price of that, and it is worth paying: a shared
+/// body with a mode flag would hide which path a given model is actually on.
+fn nn_forward_q(NnQModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tensor {
+    let t = len(tokens);
+    let h = m.cfg.n_head;
+    let d = m.cfg.n_embd;
+    let d_head = d / h;
+    let scale = nn_attn_scale(d_head);
+
+    mut x = mlx_astype(mlx_take(m.wte, tokens, 0), NN_F32);
+
+    mut i = 0;
+    while (i < m.cfg.n_layer) {
+        let ly = m.layers[i];
+
+        let xn = nn_rmsnorm(x, ly.attn_norm, m.cfg.eps);
+        let q = nn_to_heads(nn_linear_q(xn, ly.attn_q, m.group, m.bits), t, h, d_head);
+        let k = nn_to_heads(nn_linear_q(xn, ly.attn_k, m.group, m.bits), t, h, d_head);
+        let v = nn_to_heads(nn_linear_q(xn, ly.attn_v, m.group, m.bits), t, h, d_head);
+
+        let qr = mlx_rope(q, d_head, m.cfg.rope_base, 1, pos_start);
+        let kr = mlx_rope(k, d_head, m.cfg.rope_base, 1, pos_start);
+
+        caches[i].k = mlx_concatenate(caches[i].k, kr, 2);
+        caches[i].v = mlx_concatenate(caches[i].v, v, 2);
+
+        let attn = mlx_sdpa(qr, caches[i].k, caches[i].v, scale, 1);
+        let ctx = nn_linear_q(nn_from_heads(attn, t, h, d_head), ly.attn_o, m.group, m.bits);
+        x = mlx_add(x, ctx);
+
+        let hn = nn_rmsnorm(x, ly.mlp_norm, m.cfg.eps);
+        let gate = nn_silu(nn_linear_q(hn, ly.mlp_gate, m.group, m.bits));
+        let up = nn_linear_q(hn, ly.mlp_up, m.group, m.bits);
+        x = mlx_add(x, nn_linear_q(mlx_multiply(gate, up), ly.mlp_down, m.group, m.bits));
+
+        i = i + 1;
+    }
+
+    // The LM head is the embedding matrix, which is dense — weight tying means
+    // there is nothing packed to read here.
+    let xf = nn_rmsnorm(x, m.final_norm, m.cfg.eps);
+    return nn_linear(xf, m.wte);
+}
+
 /// Greedy-argmax over one row of logits. Scanning in Ionic rather than calling
 /// `mlx_argmax` keeps the int32→int64 question out of the picture, and this runs
 /// once per generated token, not per element of a matmul.
@@ -340,6 +510,30 @@ fn nn_argmax_row([float64] v) -> int64 {
 fn nn_last_logits(tensor logits, int64 t) -> [float64] {
     let row = mlx_slice(logits, t - 1, t, 0);
     return mlx_to_array(mlx_reshape(row, [mlx_dim(logits, 1)]));
+}
+
+/// Prefill + greedy decode, on the packed path. Same control flow as
+/// `nn_generate`; see there for why the prompt is included in the result.
+fn nn_generate_q(NnQModel m, [NnKv] caches, [int64] prompt, int64 n_gen) -> [int64] {
+    let out: [int64] = [];
+    mut i = 0;
+    while (i < len(prompt)) {
+        out.push(prompt[i]);
+        i = i + 1;
+    }
+
+    let logits = nn_forward_q(m, caches, prompt, 0);
+    mut last = nn_argmax_row(nn_last_logits(logits, len(prompt)));
+
+    mut step = 0;
+    while (step < n_gen) {
+        out.push(last);
+        let pos = len(prompt) + step;
+        let step_logits = nn_forward_q(m, caches, [last], pos);
+        last = nn_argmax_row(nn_last_logits(step_logits, 1));
+        step = step + 1;
+    }
+    return out;
 }
 
 /// Prefill + greedy decode. Returns the prompt followed by `n_gen` new tokens.

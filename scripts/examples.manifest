@@ -71,6 +71,11 @@ examples/math.ionic	ok	0	ok	ok
 # bootstrap removes this skip; until then it is a real backend gap, not rot.
 examples/mlx_matmul.ionic	ok	1	ok	skip
 examples/multitarget_test.ionic	ok	0	ok	ok
+# The Rust bootstrap rejects `let x: [T] = [];` ("declared [NnLayer] but init
+# is [?]"), which lib/nn.ionic uses throughout for its layer and KV-cache
+# arrays. Same gap as tiny_gpt.ionic and mlx_matmul.ionic; the native backend
+# compiles and runs it.
+examples/packed_parity.ionic	ok	0	ok	skip
 examples/rss_churn.ionic	ok	0	ok	ok
 examples/rss_churn_let.ionic	ok	0	ok	ok
 examples/showcase.ionic	ok	0	ok	ok

@@ -224,6 +224,25 @@ jobs:
       - name: MLX quantisation — round trip, fused matmul, expert gather
         run: ./scripts/mlxquant_check.sh
 
+      # ── Packed weights are what the model actually runs on ───────────────
+      # Until `nn_forward_q` existed, every quantisation builtin above was gated
+      # but unreachable from a model: `nn_linear` did a dense matmul, so a 4-bit
+      # checkpoint was expanded to 16 bits and thrown away on every decode step.
+      # The optimisations were preserved and unexercised.
+      #
+      # `lib/nn.ionic` now carries a packed forward pass beside the dense one,
+      # and this step is what keeps it wired. The gate compares logits from both
+      # paths at 4 and 8 bits and asserts two things: an absolute bound at 8
+      # bits (~1% is the true figure), and that 4-bit is much worse than 8-bit
+      # (10-19x measured). The second catches wiring — quantisation error falls
+      # steeply with precision, a mis-plumbed projection does not. Verified by
+      # swapping scales for biases: the ratio collapses to ~1.2x and it fails.
+      #
+      # Runs an Ionic example rather than a C probe because the code under test
+      # is Ionic source. Needs a real MLX backend; skips loudly without one.
+      - name: Packed weights — forward pass matches the dense reference
+        run: ./scripts/packed_parity_check.sh
+
       # ── Float literals: exponent notation, on both backends ──────────────
       # `1e9` lexed as the integer `1` followed by the identifier `e9` on BOTH
       # backends, so `1e-9` — a perfectly ordinary decay constant — could not be
