@@ -845,6 +845,24 @@ jobs:
           expect_line "decoded=[ hello world]" "decode round-trips"
           expect_line "3 357 "               "merge rule l+y -> ly applied"
 
+      # ── Byte-level tokenizer: ids must equal Hugging Face's ───────────────
+      # The SP check above proves the old path still works; this proves the new
+      # one is *correct*, which is a different claim. Qwen's tokenizer is the
+      # GPT-2 byte-level family (NFC -> split regex -> byte map -> BPE), and it
+      # is the only one a real checkpoint uses. Before this, `bpe_encode` on a
+      # Qwen vocab returned `<unk>` for every token it had not seen verbatim.
+      #
+      # The reference is the `tokenizers` package because there is no second
+      # implementation to cross-check against. It is installed here rather than
+      # assumed; if the install or the 7 MB tokenizer download fails, the script
+      # skips that half with a message instead of failing, so this step does not
+      # turn a network blip into a red build.
+      - name: Byte-level tokenizer matches Hugging Face (Qwen)
+        run: |
+          python3 -m pip install --quiet tokenizers || \
+            echo "tokenizers unavailable; the byte-level half will skip"
+          ./scripts/tokenizer_check.sh
+
       # ── HTTP server: unified request handle, end to end over a real socket ──
       # `http_accept` returns a request that owns its connection; `http_respond`
       # and `http_req_done` take that same handle back. This drives it with curl

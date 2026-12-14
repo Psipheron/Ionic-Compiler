@@ -2352,6 +2352,10 @@ fn register_builtins() -> int64 {
     register_builtin("bpe_decode",       1, TY_STR,     "");
     register_builtin("bpe_bos",          0, TY_INT64,   "");
     register_builtin("bpe_eos",          0, TY_INT64,   "");
+    // Which tokenizer pipeline the loaded file is: 0 = SentencePiece, 1 = the
+    // byte-level GPT-2 family Qwen uses. Detection reads the vocabulary itself,
+    // so this lets a test assert the choice instead of inferring it from ids.
+    register_builtin("bpe_mode",         0, TY_INT64,   "");
     register_builtin("http_serve",       1, TY_INT64,   ""); bparam(1, TY_INT64);
     register_builtin("http_accept",      1, TY_INT64,   ""); bparam(1, TY_INT64);
     register_builtin("http_method",      1, TY_STR,     ""); bparam(1, TY_INT64);

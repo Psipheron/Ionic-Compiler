@@ -1,0 +1,71 @@
+/// Print the token ids a tokenizer produces for one string, for comparison
+/// against Hugging Face's `tokenizers` in scripts/tokenizer_check.sh.
+///
+/// One line of output, space-separated ids, so the shell can diff it without
+/// knowing anything about Ionic. The mode is printed too: `scripts/tokenizer_check.sh`
+/// asserts byte-level checkpoints are detected as byte-level rather than only
+/// that the ids happen to match, because a SentencePiece path that returned no
+/// ids at all would otherwise "agree" on the empty string.
+import "../lib/std/io.ionic";
+
+/// Format ids space-separated with NO trailing separator.
+///
+/// `str_join` puts the separator after *every* element including the last -- it
+/// is a terminator, not a separator (docs/language.md) -- so joining with " "
+/// leaves a trailing space, which breaks an exact string comparison against the
+/// reference. Building it by hand is the shortest correct form.
+fn ids_line([int64] ids) -> string {
+    mut out = "";
+    mut i = 0;
+    while (i < len(ids)) {
+        if (i > 0) { out = str_concat(out, " "); }
+        out = str_concat(out, int64_to_str(ids[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Escape the four characters that would otherwise break the one-line
+/// `decoded=` output: backslash, newline, carriage return, tab.
+///
+/// Without this the decoded text is truncated at its first newline, so every
+/// multi-line corpus string (a Python function, a Markdown document) reported a
+/// decode mismatch that was entirely the harness's fault -- the ids agreed and
+/// the text agreed up to the line break. The escape order matters: backslash is
+/// replaced first, or escaping "\n" would then have its own backslash escaped
+/// by the next pass.
+fn escape_line(string s) -> string {
+    mut r = str_replace(s, "\\", "\\\\");
+    r = str_replace(r, "\n", "\\n");
+    r = str_replace(r, "\r", "\\r");
+    r = str_replace(r, "\t", "\\t");
+    return r;
+}
+
+fn main() -> int64 {
+    // argv: <tokenizer.json> <text...>
+    let path = get_arg(0);
+    if (str_eq(path, "")) {
+        println("usage: tok_probe <tokenizer.json> <text>");
+        return 2;
+    }
+    let n = bpe_load(path);
+    if (n < 0) {
+        println("LOAD_FAILED");
+        return 1;
+    }
+    println(str_concat("mode=", int64_to_str(bpe_mode())));
+
+    let text = get_arg(1);
+    // Optional third argument: 1 to prepend BOS, so the gate can assert both
+    // the bare ids and the BOS-prefixed form. Default is no BOS, which is what
+    // a generation loop wants (it feeds a prompt it has already framed).
+    mut add_bos = 0;
+    if (str_eq(get_arg(2), "1")) { add_bos = 1; }
+    let ids: [int64] = [0];
+    arr_reset(ids);
+    bpe_encode(text, ids, add_bos);
+    println(str_concat("ids=", ids_line(ids)));
+    println(str_concat("decoded=", escape_line(bpe_decode(ids))));
+    return 0;
+}

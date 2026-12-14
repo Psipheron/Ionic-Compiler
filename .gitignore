@@ -51,3 +51,6 @@ models/
 # Default output name when -o is omitted
 /a.out
 /a.out.o
+
+# Downloaded at test time by scripts/tokenizer_check.sh (7 MB)
+/testdata/qwen_tokenizer/

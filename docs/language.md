@@ -557,6 +557,44 @@ model_free(mdl);   // released here instead of at scope exit
 shape: one for the implicit form, one for the explicit form, and one per model
 when several are live.
 
+### BPE tokenizer
+| Function | Description |
+|----------|-------------|
+| `bpe_load(string path) -> int64` | Load a HF `tokenizer.json`; returns vocab size, or `-1` |
+| `bpe_encode(string text, int64[] out, int64 add_bos) -> int64` | Encode into `out` (reset first); returns token count |
+| `bpe_decode(int64[] ids) -> string` | Decode token ids back to text |
+| `bpe_bos() -> int64` | Beginning-of-sequence id |
+| `bpe_eos() -> int64` | End-of-sequence id |
+| `bpe_mode() -> int64` | `0` = SentencePiece, `1` = byte-level GPT-2 |
+
+A model needs the same tokenization its checkpoint was trained with, and there
+are two pipelines in the wild that are *not* variants of one another:
+
+- **SentencePiece** (`bpe_mode() == 0`): a U+2581 word marker, greedy
+  longest-match seeding, `<0xNN>` byte fallback. This is the older path.
+- **Byte-level** (`bpe_mode() == 1`): NFC, a split regex, a byte→printable
+  codepoint map, then BPE over those images. This is every Qwen checkpoint.
+
+`bpe_load` works out which one a file is from its vocabulary — byte-level vocabularies
+contain the image of a space byte (`Ġ`, U+0120) and have no U+2581 — so a caller
+never passes a mode, and a checkpoint cannot be mislabelled. `bpe_mode` exposes
+the decision so a test can assert it.
+
+`bpe_encode` writes into an array the caller owns; reset it first.
+
+```ionic
+let n = bpe_load("tokenizer.json");          // -1 if the file cannot be read
+let ids: [int64] = [0];
+arr_reset(ids);
+bpe_encode("Hello, world", ids, 0);          // 0 = no BOS; a generation loop
+                                             //   frames its own prompt
+println(bpe_decode(ids));                    // "Hello, world"
+```
+
+The ids match what Hugging Face's `tokenizers` produces for the same input;
+`scripts/tokenizer_check.sh` asserts that against a 290-string corpus for a
+real Qwen vocabulary.
+
 ### MLX tensor backend
 
 Apple-silicon array runtime. A handle's type records its **pool**, not a

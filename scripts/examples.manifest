@@ -99,6 +99,12 @@ examples/stdlib_test.ionic	ok	0	ok	ok
 # mlx_matmul: lib/nn.ionic is not a std.* module, and the bootstrap does not
 # resolve a `../lib/` path import.
 examples/tiny_gpt.ionic	ok	1	ok	skip
+# Exits 2 on purpose: run with no argv it prints usage. That is the whole
+# assertion here — that the program builds and reaches its argument handling.
+# What it prints for real input (ids and decode against HF's tokenizer) is
+# checked by scripts/tokenizer_check.sh, which supplies the tokenizer path.
+# Rust bootstrap skipped for the same reason as tiny_gpt: it imports ../lib/std.
+examples/tok_probe.ionic	ok	2	ok	skip
 examples/type_error.ionic	neg	-	ok	ok
 examples/mastery/00_discrepancies.ionic	ok	0	ok	ok
 # Exits 7 on purpose: "explicit exit status — main's return value is ignored".

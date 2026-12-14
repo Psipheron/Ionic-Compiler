@@ -3115,6 +3115,7 @@ fn ncg_call(int64 node) -> int64 {
     if (str_eq(callee, "bpe_decode"))        { real_callee = "ionic_bpe_decode"; }
     if (str_eq(callee, "bpe_bos"))           { real_callee = "ionic_bpe_bos"; }
     if (str_eq(callee, "bpe_eos"))           { real_callee = "ionic_bpe_eos"; }
+    if (str_eq(callee, "bpe_mode"))          { real_callee = "ionic_bpe_mode"; }
     if (str_eq(callee, "http_serve"))        { real_callee = "ionic_http_serve"; }
     if (str_eq(callee, "http_accept"))       { real_callee = "ionic_http_accept"; }
     if (str_eq(callee, "http_method"))       { real_callee = "ionic_http_method"; }
