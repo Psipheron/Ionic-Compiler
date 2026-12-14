@@ -128,7 +128,28 @@ fn node_ty_arr_elem_sv(int64 ty_node) -> string {
 fn node_ty_val_sv(int64 ty_node) -> string {
     if (ty_node == 0) { return ""; }
     if (nd_kind[ty_node] == ND_TY_NAMED) { return nd_sv[ty_node]; }
-    return node_ty_arr_elem_sv(ty_node);
+    return node_ty_elem_sv(ty_node);
+}
+
+// Element-type sv-string of an array annotation, including the struct case.
+//
+// `node_ty_arr_elem_sv` goes through `elem_sv`, which returns "" for TY_STRUCT
+// because a TY_* code cannot name a struct. That is fine for an int64 array and
+// wrong for `[P]`: the return type of `fn build() -> [P]` then recorded "", so
+// `let ps = build()` had no element struct name, `ps[0].b` resolved against no
+// struct, `st_field_offset` returned -1, and the field index stayed 0 — every
+// field of every element read the first one. `build()` returning two
+// `I { a:11, b:22, c:33 }` printed 11,11,11 and 44,44,44: the element stride was
+// right, so this was never an indexing bug.
+//
+// The struct name lives on the inner ND_TY_NAMED node, so it is read from there
+// directly rather than reconstructed from a code.
+fn node_ty_elem_sv(int64 ty_node) -> string {
+    if (nd_kind[ty_node] != ND_TY_ARRAY) { return ""; }
+    let inner = nd_i2[ty_node];
+    if (inner == 0) { return ""; }
+    if (nd_kind[inner] == ND_TY_NAMED) { return nd_sv[inner]; }
+    return elem_sv(node_ty_to_int(inner));
 }
 
 // Element type (TY_*) of an array-literal AST node, by inspecting the first
@@ -1939,7 +1960,11 @@ fn register_struct_node(int64 node) -> int64 {
         let fname = nd_sv[fld];
         let fty_n = nd_i2[fld];
         let fty   = node_ty_to_int(fty_n);
-        let ftsv  = node_ty_sv(fty_n);
+        // `node_ty_val_sv`, not `node_ty_sv`: the latter only names a *struct*
+        // type, so an array field (`layers: [NnLayer]`) recorded "" and
+        // `m.layers[i].field` could not resolve its element's struct. The
+        // array case is the same one `node_ty_val_sv` was fixed for below.
+        let ftsv  = node_ty_val_sv(fty_n);
         stf_count = stf_count + 1;
         if (stf_count < len(stf_names)) {
             stf_names[stf_count] = fname;
@@ -2534,6 +2559,14 @@ fn register_builtins() -> int64 {
     register_builtin("mlx_dequantize_3bit", 6, TY_ARRAY, elem_sv(TY_FLOAT64));
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_TENSOR_CPU);
     bparam(4, TY_INT64); bparam(5, TY_INT64); bparam(6, TY_INT64);
+    // 3-bit in 256-weight super-blocks: 112 bytes per 256 weights (3.5 b/w)
+    // instead of the 1.0 b/w of f16 metadata the pair above spends. One uint8
+    // tensor both ways, so there is no `group` argument — the super-block is the
+    // grouping. `din` must be a multiple of 256.
+    register_builtin("mlx_quantize_3bit_super", 3, TY_ARRAY, "");
+    bparam(1, TY_ARRAY); bparam(2, TY_INT64); bparam(3, TY_INT64);
+    register_builtin("mlx_dequantize_3bit_super", 3, TY_ARRAY, elem_sv(TY_FLOAT64));
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64); bparam(3, TY_INT64);
     // Calibrate + quantise + fit the low-rank correction in one call, because
     // the three steps share the same host-side buffers and doing them
     // separately would mean copying the weight matrix across the boundary
@@ -2545,6 +2578,50 @@ fn register_builtins() -> int64 {
     // Apply the per-channel inverse scale to x in place (returns x).
     register_builtin("mlx_awq_scale_input", 2, TY_ARRAY, elem_sv(TY_FLOAT64));
     bparam(1, TY_ARRAY); bparam(2, TY_TENSOR_CPU);
+
+    // ── MLX's own quantisation format ────────────────────────────────────────
+    //
+    // Distinct from the project's packers above. Those define a layout this
+    // repo owns and can measure; these call MLX's implementation of the format
+    // a *real checkpoint* is stored in, which is the only reason to have them:
+    // the mlx-community Qwen conversions ship `weight` (packed uint32) plus
+    // `scales` and `biases` (f16) per quantised matrix, and reimplementing that
+    // format by hand would be both redundant and easy to get subtly wrong.
+    //
+    // `mlx_gather_qmm` is the one that matters most for scale: it is the fused
+    // quantised MoE matmul, taking a per-token expert index. Writing it by hand
+    // means a gather, a per-expert loop and a scatter-add; the selection-matrix
+    // shortcut that works on 4 experts is O(experts) dense compute at 128.
+    //
+    // Signatures:
+    //   quantize(w, group_size, bits, mode)            -> [int64] handles
+    //   dequantize(w, scales, biases, gs, bits, mode, dtype) -> tensor
+    //   quantized_matmul(x, w, scales, biases, transpose, gs, bits, mode)
+    //   gather_mm(x, w, lhs_indices, rhs_indices, sorted)
+    //   gather_qmm(x, w, scales, biases, lhs, rhs, transpose, gs, bits, mode, sorted)
+    //
+    // `group_size` and `bits` cross as plain int64; 0 means "let MLX choose".
+    // `mode` is "affine" (scales + biases) or "mxfp4". `biases` may be a null
+    // tensor handle (0) for formats without them.
+    register_builtin("mlx_quantize", 4, TY_ARRAY, elem_sv(TY_INT64));
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64);
+    bparam(3, TY_INT64); bparam(4, TY_STR);
+    register_builtin("mlx_dequantize", 7, TY_TENSOR_CPU, "");
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_TENSOR_CPU);
+    bparam(4, TY_INT64); bparam(5, TY_INT64); bparam(6, TY_STR);
+    bparam(7, TY_INT64);
+    register_builtin("mlx_quantized_matmul", 8, TY_TENSOR_CPU, "");
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_TENSOR_CPU);
+    bparam(4, TY_TENSOR_CPU); bparam(5, TY_INT64); bparam(6, TY_INT64);
+    bparam(7, TY_INT64); bparam(8, TY_STR);
+    register_builtin("mlx_gather_mm", 5, TY_TENSOR_CPU, "");
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU);
+    bparam(3, TY_ARRAY); bparam(4, TY_ARRAY); bparam(5, TY_INT64);
+    register_builtin("mlx_gather_qmm", 11, TY_TENSOR_CPU, "");
+    bparam(1, TY_TENSOR_CPU); bparam(2, TY_TENSOR_CPU); bparam(3, TY_TENSOR_CPU);
+    bparam(4, TY_TENSOR_CPU); bparam(5, TY_ARRAY); bparam(6, TY_ARRAY);
+    bparam(7, TY_INT64); bparam(8, TY_INT64); bparam(9, TY_INT64);
+    bparam(10, TY_STR); bparam(11, TY_INT64);
     // The element type must be declared, not left empty. `ret_sv` for an array
     // builtin *is* its element type (see elem_sv), and an empty one means
     // "unknown" — which is what made `let d = mlx_dequantize_2bit(...)` an
@@ -2985,6 +3062,11 @@ fn sc_expr(int64 node) -> int64 {
             sc_ty = TY_INT64; sc_sv = ""; return 0;
         }
         if (obj_ty == TY_ARRAY) {
+            // An array's sv column carries the element type, and for a `[P]`
+            // that is the struct's *name* rather than a TY_* code — `elem_sv`
+            // cannot encode TY_STRUCT, which is why `node_ty_elem_sv` stores the
+            // name instead. `elem_from_sv` decodes only numeric codes, so an
+            // unknown answer here means "the sv is a struct name".
             let ety = elem_from_sv(obj_sv);
             // The element is as placement-typed as a name is. This was the other
             // hole: `box_arr[0]` reached a host-pool tensor without passing
@@ -2992,6 +3074,13 @@ fn sc_expr(int64 node) -> int64 {
             // TY_UNKNOWN for the tensor codes and there was no check here.
             sc_active_node = node;
             sc_check_placement_value(ety, "element");
+            // Publishing the element's struct name is what lets `m.layers[i].q`
+            // resolve: the field access above this node asks sc_expr for its
+            // receiver's type, and with sv set to "" it found no struct and read
+            // field 0.
+            if (ety == TY_UNKNOWN && str_len(obj_sv) > 0) {
+                sc_ty = TY_STRUCT; sc_sv = obj_sv; return 0;
+            }
             sc_ty = ety; sc_sv = ""; return 0;
         }
         if (obj_ty != TY_UNKNOWN) {

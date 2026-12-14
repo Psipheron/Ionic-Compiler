@@ -832,10 +832,30 @@ fn ncg_array_elem_stype(int64 n) -> string {
         return "";
     }
     if (k == ND_ARRAY_LIT) { return ncg_array_lit_stype(n); }
-    // A call returning `[P]`: the checker records only TY_STRUCT for the element,
-    // so the name is not recoverable from there. A struct-returning function's
-    // *element* type would need a new table; no code in the tree does this yet,
-    // and returning "" degrades to "field 0" rather than mis-typing.
+    // A call returning `[P]`. The checker's `fn_ret_svs` now carries the element
+    // struct's *name* (see node_ty_elem_sv), because `elem_sv` cannot encode
+    // TY_STRUCT — a `-> [P]` used to store "" and this returned "", so
+    // `build()[0].b` read field 0. A scalar element type still arrives as a
+    // TY_* code, which `elem_from_sv` recognises, and that is not a struct name:
+    // returning it here would hand `st_find` a number.
+    if (k == ND_CALL) {
+        let rsv = fn_ret_sv(nd_sv[n]);
+        if (elem_from_sv(rsv) != TY_UNKNOWN) { return ""; }
+        return rsv;
+    }
+    // A struct *field* whose type is an array — `m.layers`, where `NnModel` has
+    // `layers: [NnLayer]`. Without this case `m.layers[i].q` had no element
+    // struct name and read field 0, the same way the `-> [P]` case above did.
+    // `st_field_sv` is what the struct pre-pass recorded via `node_ty_val_sv`,
+    // so the name is already there; this only has to route to it.
+    if (k == ND_FIELD_ACCESS) {
+        let outer = ncg_stype_of(nd_i2[n]);
+        if (str_eq(outer, "")) { return ""; }
+        let st = st_find(outer);
+        if (st == 0) { return ""; }
+        if (st_field_ty(st, nd_sv[n]) != TY_ARRAY) { return ""; }
+        return st_field_sv(st, nd_sv[n]);
+    }
     return "";
 }
 
@@ -1052,7 +1072,14 @@ fn ncg_arr_producer(string callee) -> int64 {
     if (str_eq(callee, "mlx_dequantize_2bit")) { return 1; }
     if (str_eq(callee, "mlx_quantize_3bit"))   { return 1; }
     if (str_eq(callee, "mlx_dequantize_3bit")) { return 1; }
+    if (str_eq(callee, "mlx_quantize_3bit_super"))   { return 1; }
+    if (str_eq(callee, "mlx_dequantize_3bit_super")) { return 1; }
     if (str_eq(callee, "mlx_quantize_awq_lowrank")) { return 1; }
+    // MLX's native quantiser also allocates the [int64] it returns. The three
+    // handles inside are tensor references the *caller* owns — the array's
+    // elements are plain int64, so the element-release rule (which only reclaims
+    // the array's own header and data) is exactly right here.
+    if (str_eq(callee, "mlx_quantize"))   { return 1; }
     // `mlx_awq_scale_input` is deliberately NOT here: it returns the array it was
     // given (scaled in place), so it is a borrow, not a fresh allocation. Listing
     // it would make the exit block release a value the caller still holds.
@@ -3188,8 +3215,19 @@ fn ncg_call(int64 node) -> int64 {
     if (str_eq(callee, "mlx_dequantize_2bit"))   { real_callee = "ionic_mlx_dequantize_2bit"; }
     if (str_eq(callee, "mlx_quantize_3bit"))     { real_callee = "ionic_mlx_quantize_3bit"; }
     if (str_eq(callee, "mlx_dequantize_3bit"))   { real_callee = "ionic_mlx_dequantize_3bit"; }
+    if (str_eq(callee, "mlx_quantize_3bit_super"))   { real_callee = "ionic_mlx_quantize_3bit_super"; }
+    if (str_eq(callee, "mlx_dequantize_3bit_super")) { real_callee = "ionic_mlx_dequantize_3bit_super"; }
     if (str_eq(callee, "mlx_quantize_awq_lowrank")) { real_callee = "ionic_mlx_quantize_awq_lowrank"; }
     if (str_eq(callee, "mlx_awq_scale_input"))   { real_callee = "ionic_mlx_awq_scale_input"; }
+    // MLX's native quantisation format — the one a real checkpoint ships in.
+    // Distinct from the project's own packers above: these call MLX's
+    // implementation, so a program can read an mlx-community quantised model
+    // instead of re-quantising float weights it happened to have.
+    if (str_eq(callee, "mlx_quantize"))          { real_callee = "ionic_mlx_quantize"; }
+    if (str_eq(callee, "mlx_dequantize"))        { real_callee = "ionic_mlx_dequantize"; }
+    if (str_eq(callee, "mlx_quantized_matmul"))  { real_callee = "ionic_mlx_quantized_matmul"; }
+    if (str_eq(callee, "mlx_gather_mm"))         { real_callee = "ionic_mlx_gather_mm"; }
+    if (str_eq(callee, "mlx_gather_qmm"))        { real_callee = "ionic_mlx_gather_qmm"; }
     if (str_eq(callee, "now_ns"))                { real_callee = "ionic_now_ns"; }
     if (str_eq(callee, "mlx_available"))       { real_callee = "ionic_mlx_available"; }
     if (str_eq(callee, "mlx_metal_available")) { real_callee = "ionic_mlx_metal_available"; }
@@ -3346,7 +3384,15 @@ fn ncg_stmt(int64 node) -> int64 {
         // so the oracle never sees the call node at all.
         if (nd_kind[init] == ND_CALL && local_get_elem(name) == 0) {
             let rsv = fn_ret_sv(nd_sv[init]);
-            if (str_len(rsv) != 0) { local_set_elem(slot, elem_from_sv(rsv)); }
+            if (str_len(rsv) != 0) {
+                // A struct element type arrives as the struct's *name*, not a
+                // TY_* code — `elem_from_sv` reports unknown for it. Recording
+                // it in `local_arr_stype` is the only channel that can hold the
+                // name, and without it `let ps = build()` (build() -> [P]) left
+                // `ps[0].b` resolving to field 0 for every element.
+                if (elem_from_sv(rsv) == TY_UNKNOWN) { local_set_arr_stype(slot, rsv); }
+                else { local_set_elem(slot, elem_from_sv(rsv)); }
+            }
         }
         // RAII: a local bound to a freshly loaded model owns that resource.
         if (ncg_model_expr(init) == 1) { local_set_model(name, 1); }

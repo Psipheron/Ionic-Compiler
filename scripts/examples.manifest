@@ -75,6 +75,14 @@ examples/rss_churn.ionic	ok	0	ok	ok
 examples/rss_churn_let.ionic	ok	0	ok	ok
 examples/showcase.ionic	ok	0	ok	ok
 examples/stdlib_test.ionic	ok	0	ok	ok
+# Needs a real MLX backend to load the checkpoint, so both backends agree it
+# compiles and that it exits 1 without one ("failed to load weights"). The
+# forward pass itself is checked by scripts/tiny_gpt_check.sh, which runs where
+# mlx-c exists and compares all 32 logits against scripts/gen_tiny_gpt.py's
+# numpy reference. The Rust bootstrap is skipped for the same reason as
+# mlx_matmul: lib/nn.ionic is not a std.* module, and the bootstrap does not
+# resolve a `../lib/` path import.
+examples/tiny_gpt.ionic	ok	1	ok	skip
 examples/type_error.ionic	neg	-	ok	ok
 examples/mastery/00_discrepancies.ionic	ok	0	ok	ok
 # Exits 7 on purpose: "explicit exit status — main's return value is ignored".

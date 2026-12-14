@@ -603,52 +603,90 @@ int64_t ionic_mlx_dtype(void *h) {
 
 /* Copy the tensor out into a flat [float64] Ionic array (row-major).
  * Evaluates first. Any dtype is converted to float64; use mlx_dtype() if you
- * need to know what it was. Note the element order is MLX's row-major order. */
+ * need to know what it was. Note the element order is MLX's row-major order.
+ *
+ * ── Materialise before reading, or a transposed view reads out wrong ────────
+ *
+ * `mlx_array_data_<dtype>` returns a pointer to the array's *storage*, not to
+ * its logical element order. For an array that is a non-materialised view — a
+ * transpose, a strided slice, the `[B,H,T,D]`/`[B,T,H,D]` reshuffles an attention
+ * block does constantly — those two orders differ, and the raw pointer hands
+ * back the storage order. Measured directly: transposing [[1,2,3],[4,5,6]]
+ * gives shape 3x2 but the raw pointer still reads 1 2 3 4 5 6, not 1 4 2 5 3 6.
+ * Nothing errors; the program just computes on the wrong numbers, which is the
+ * worst failure mode there is.
+ *
+ * (MLX's own `_mlx_array_is_row_contiguous` even reports such a transposed
+ * array as contiguous, so that predicate cannot be used to decide this.)
+ *
+ * `mlx_contiguous` materialises a row-major copy and is a no-op on an array that
+ * already is one, so doing it unconditionally costs nothing in the common case
+ * and is correct in every case. The copy is freed before returning.
+ */
 void *ionic_mlx_to_array(void *h) {
     MlxTensor *t = mlx_tensor_of(h);
     if (!t) return ionic_array_alloc(1);
-    if (mlx_ck(mlx_array_eval(t->a)) != 0) return ionic_array_alloc(1);
 
-    size_t total = mlx_array_size(t->a);
+    /* Materialise a row-major copy so the element pointer below reads in
+     * logical order. Freeing it at the end is handled by the single `goto out`
+     * path so every early return still releases it. */
+    mlx_array src = mlx_array_new();
+    if (mlx_ck(mlx_contiguous(&src, t->a, /*allow_col_major*/ false,
+                              pool_stream(t->pool))) != 0) {
+        mlx_array_free(src);
+        return ionic_array_alloc(1);
+    }
+    if (mlx_ck(mlx_array_eval(src)) != 0) {
+        mlx_array_free(src);
+        return ionic_array_alloc(1);
+    }
+
+    size_t total = mlx_array_size(src);
     IonicArray *out = ionic_array_alloc((int64_t)(total > 0 ? total : 1));
-    mlx_dtype dt = mlx_array_dtype(t->a);
+    mlx_dtype dt = mlx_array_dtype(src);
 
     /* Read natively where possible, then widen to double bit patterns. */
     switch (dt) {
         case MLX_FLOAT32: {
-            const float *p = mlx_array_data_float32(t->a);
+            const float *p = mlx_array_data_float32(src);
             if (!p) break;
             for (size_t i = 0; i < total; i++) ionic_array_push_i64(out, d2i64((double)p[i]));
+            mlx_array_free(src);
             return out;
         }
         case MLX_FLOAT64: {
-            const double *p = mlx_array_data_float64(t->a);
+            const double *p = mlx_array_data_float64(src);
             if (!p) break;
             for (size_t i = 0; i < total; i++) ionic_array_push_i64(out, d2i64(p[i]));
+            mlx_array_free(src);
             return out;
         }
         case MLX_INT64: {
-            const int64_t *p = mlx_array_data_int64(t->a);
+            const int64_t *p = mlx_array_data_int64(src);
             if (!p) break;
             for (size_t i = 0; i < total; i++) ionic_array_push_i64(out, d2i64((double)p[i]));
+            mlx_array_free(src);
             return out;
         }
         case MLX_INT32: {
-            const int32_t *p = mlx_array_data_int32(t->a);
+            const int32_t *p = mlx_array_data_int32(src);
             if (!p) break;
             for (size_t i = 0; i < total; i++) ionic_array_push_i64(out, d2i64((double)p[i]));
+            mlx_array_free(src);
             return out;
         }
         case MLX_UINT8: {
-            const uint8_t *p = mlx_array_data_uint8(t->a);
+            const uint8_t *p = mlx_array_data_uint8(src);
             if (!p) break;
             for (size_t i = 0; i < total; i++) ionic_array_push_i64(out, d2i64((double)p[i]));
+            mlx_array_free(src);
             return out;
         }
         case MLX_BOOL: {
-            const bool *p = mlx_array_data_bool(t->a);
+            const bool *p = mlx_array_data_bool(src);
             if (!p) break;
             for (size_t i = 0; i < total; i++) ionic_array_push_i64(out, d2i64(p[i] ? 1.0 : 0.0));
+            mlx_array_free(src);
             return out;
         }
         default: break;   /* f16/bf16: go through a cast below */
@@ -656,7 +694,7 @@ void *ionic_mlx_to_array(void *h) {
 
     /* Fallback: cast to f32 in-graph, then read. */
     mlx_array c = mlx_array_new();
-    if (mlx_ck(mlx_astype(&c, t->a, MLX_FLOAT32, pool_stream(t->pool))) == 0
+    if (mlx_ck(mlx_astype(&c, src, MLX_FLOAT32, pool_stream(t->pool))) == 0
         && mlx_ck(mlx_array_eval(c)) == 0) {
         const float *p = mlx_array_data_float32(c);
         if (p) {
@@ -664,6 +702,7 @@ void *ionic_mlx_to_array(void *h) {
         }
     }
     mlx_array_free(c);
+    mlx_array_free(src);
     return out;
 }
 
@@ -2070,6 +2109,345 @@ void *ionic_mlx_dequantize_3bit(void *codes, void *scales, void *zeros,
     return out;
 }
 
+/* ── 3-bit quantisation in 256-weight super-blocks (Q3_K/Q4_K shape) ─────────
+ *
+ * Why a second entry point and not a change to `ionic_mlx_quantize_3bit`. The
+ * existing one keeps an f16 (scale, zero) pair per GROUP weights — 32 bits per
+ * 32 weights, i.e. 1.0 bit/weight of metadata. That is half again the size of
+ * the codes themselves, so a "3-bit" tensor is really 4.06 bits/weight before
+ * the low-rank side channel. Nothing about the *codes* is wrong; the metadata
+ * is simply stored at a precision the codes cannot use.
+ *
+ * The fix is the two-level scheme every production 3- and 4-bit format uses:
+ * one f16 anchor pair per SUPER-BLOCK of 256 weights, and each sub-group's
+ * scale/zero stored as a 6-bit integer relative to that anchor.
+ *
+ *   offset  size  field
+ *   ------  ----  -----
+ *        0    96  payload: 256 weights x 3 bits, sub-group aligned
+ *       96     2  d    f16  — super-block scale  (scale   = d    * qs_g)
+ *       98     2  dmin f16  — super-block min    (zero    = dmin * qm_g)
+ *      100     6  8 x 6-bit sub-scales qs[0..7]
+ *      106     6  8 x 6-bit sub-mins   qm[0..7]
+ *      ---   ---
+ *      112 bytes per 256 weights = 3.5000 bits/weight
+ *
+ * 112 = 7 x 16, so every super-block is 16-byte aligned and a 32-lane SIMD
+ * group reading a whole block issues seven aligned 16-byte loads. That is the
+ * only reason to prefer 256 over, say, 192: the stride stays a multiple of 16.
+ *
+ * ## The payload has no pad word, unlike the row-major layout
+ *
+ * `q3_words_per_row` adds a word per ROW because the unpacker reads a 64-bit
+ * window and the last code of a row could otherwise read past the end. Under
+ * super-blocks that padding is unnecessary and is dropped: sub-group g starts
+ * at bit 96g, and 96 is a multiple of 32, so every sub-group begins and ends on
+ * a word boundary. Measured on the shipped example (DIN=512, DOUT=2048), the
+ * pad word alone was 4 B x 2048 = 0.0625 bits/weight.
+ *
+ * ## Why two anchors and not one
+ *
+ * One f16 pair per sub-group is exact but costs 1.0 bit/weight. Q4_K's answer is
+ * to keep TWO super-block anchors, d and dmin, because a sub-group's two
+ * degrees of freedom are a step and an offset, and one shared anchor cannot
+ * scale both. With them the reconstruction is
+ *
+ *     w ~= d * qs_g * q_k  -  dmin * qm_g          q_k in 0..7
+ *
+ * i.e. the step is quantised to 1/63 relative and the offset to dmin/2
+ * absolute. The 6-bit fields are far below the 3-bit rounding step, which is why
+ * this is a storage change and not an accuracy change. Measured against the
+ * existing per-group f16 path (scripts/qsbprobe.c, which runs both packers over
+ * the same weights): the super-block MSE is +0.1% (uniform), +0.2% (gaussian) and
+ * +0.9% (all-positive) — i.e. within one percent, sometimes slightly better,
+ * depending on the distribution.
+ *
+ * ## The offset needs a SIGN, and llama.cpp's Q4_K convention does not have one
+ *
+ * Upstream Q4_K reconstructs `w = d*qs*q - dmin*qm` with `qm` unsigned, which
+ * can only express an offset at or below zero. That is fine for weights whose
+ * sub-groups straddle zero — the common case — but it clips any sub-group whose
+ * minimum is *positive*: measured, 20000 of 20000 sub-groups of N(5,1) weights
+ * have min > 0, and every one of them would be reconstructed too low by up to
+ * `dmin*63`.
+ *
+ * So `qm` here is SIGNED, stored biased: field = qm + 32, qm in [-32, 31].
+ *
+ *     step_g = d    * qs_g      qs unsigned 0..63
+ *     zero_g = dmin * qm_g      qm signed  -32..31
+ *
+ * Both anchors are chosen as the super-block maximum of what they scale, so
+ * every sub-group's field is an integer the whole block shares:
+ *
+ *     d    = max_g(step_g) / 63
+ *     dmin = max_g(|zero_g|) / 31
+ *
+ * The decoder needs only `{d, dmin, qs_g, qm_g}` — all four are in the block.
+ * An earlier draft of this code stored the offset as a fraction of the
+ * sub-group's own min/max and did not store min/max, which made the block
+ * undecodable; the fields below are the complete set, and that property is what
+ * the round-trip check in scripts/qsbprobe.c exists to hold.
+ *
+ * Returns {blocks} — one uint8 tensor, shape [DOUT, DIN/256 * 112].
+ */
+
+#define QSB_WEIGHTS   256
+#define QSB_SUBGROUP   32
+#define QSB_NSUB        8
+#define QSB_BLOCK     112   /* total bytes per super-block */
+
+/* Byte offset of sub-group g's payload inside a super-block. */
+static int64_t qsb_payload_off(int64_t g) { return g * (QSB_SUBGROUP * 3 / 8); }
+
+/* Read a 6-bit field from a packed byte array. `idx` counts 6-bit units.
+ *
+ * The second byte is loaded ONLY when the field actually straddles a byte
+ * boundary. Unconditionally reading it would run one byte past a 6-byte region:
+ * field 7 occupies bits 42..47, entirely inside byte 5, so the 2-byte window
+ * would touch byte 6 — harmless for the scales at offset 100 (byte 112 is still
+ * inside the block) but a real overrun for the mins at offset 106, whose byte 6
+ * is the byte after the super-block. `sh + 6 > 8` is exactly "straddles". */
+static uint32_t qsb_get6(const uint8_t *p, int64_t idx) {
+    int64_t  bit = idx * 6;
+    int64_t  by  = bit >> 3;
+    int64_t  sh  = bit & 7;
+    uint32_t w   = (uint32_t)p[by];
+    if (sh + 6 > 8) w |= (uint32_t)p[by + 1] << 8;
+    return (w >> sh) & 0x3Fu;
+}
+
+/* Write a 6-bit field into a packed byte array. Same straddle guard as above,
+ * and it matters in both directions: writing the high byte unconditionally put
+ * an out-of-range zero after the last min field, and it put it into the byte
+ * that belongs to whatever follows the 6-byte region. */
+static void qsb_put6(uint8_t *p, int64_t idx, uint32_t v) {
+    int64_t   bit = idx * 6;
+    int64_t   by  = bit >> 3;
+    int64_t   sh  = bit & 7;
+    int       hi  = (sh + 6 > 8);
+    uint32_t  w   = (uint32_t)p[by];
+    if (hi) w |= (uint32_t)p[by + 1] << 8;
+    w &= ~(0x3Fu << sh);
+    w |= (v & 0x3Fu) << sh;
+    p[by] = (uint8_t)(w & 0xFF);
+    if (hi) p[by + 1] = (uint8_t)((w >> 8) & 0xFF);
+}
+
+/* Signed 6-bit field: store qm + bias, read back by removing it.
+ *
+ * A signed field is what lets the offset work whatever the sign of the weights.
+ * Six bits have no spare sign, so one bit's worth of range is spent on the bias:
+ * qm ranges over [-32, 31] — 64 distinct values, encoded 0..63. */
+#define QSB_QM_BIAS 32
+
+static uint32_t qsb_enc_qm(long qm) {
+    long v = qm + QSB_QM_BIAS;
+    if (v < 0)  v = 0;
+    if (v > 63) v = 63;
+    return (uint32_t)v;
+}
+
+static long qsb_dec_qm(uint32_t field) { return (long)field - QSB_QM_BIAS; }
+
+/* Pack a row-major [float64] matrix into 112-byte super-blocks.
+ *
+ * `group` is not a parameter: the super-block IS the grouping, and `din` must
+ * be a multiple of 256 so that every row is a whole number of super-blocks.
+ * 1408 and other widths not divisible by 256 are rejected rather than padded
+ * with a partial block, because a half-filled block would report a bits/weight
+ * figure it does not achieve.
+ */
+void *ionic_mlx_quantize_3bit_super(void *w_arr, int64_t dout, int64_t din) {
+    ionic_mlx_init();
+    IonicArray *wa = (IonicArray *)w_arr;
+    if (!wa || dout < 1 || din < 1) {
+        fprintf(stderr, "[ionic/mlx] quantize_3bit_super: bad args\n");
+        return NULL;
+    }
+    if ((int64_t)wa->len != dout * din) {
+        fprintf(stderr, "[ionic/mlx] quantize_3bit_super: expected %lld values, got %lld\n",
+                (long long)(dout * din), (long long)wa->len);
+        return NULL;
+    }
+    if (din % QSB_WEIGHTS != 0) {
+        fprintf(stderr, "[ionic/mlx] quantize_3bit_super: din must be a multiple of %d "
+                        "(got %lld)\n", QSB_WEIGHTS, (long long)din);
+        return NULL;
+    }
+
+    int64_t nsb   = din / QSB_WEIGHTS;   /* super-blocks per row */
+    int64_t bpr   = nsb * QSB_BLOCK;     /* bytes per row       */
+    uint8_t *blk  = (uint8_t *)calloc((size_t)(bpr * dout), 1);
+    if (!blk) return NULL;
+
+    const int64_t *src = (const int64_t *)wa->data;
+    for (int64_t row = 0; row < dout; row++) {
+        for (int64_t s = 0; s < nsb; s++) {
+            uint8_t *b = blk + row * bpr + s * QSB_BLOCK;
+            int64_t base = row * din + s * QSB_WEIGHTS;
+
+            /* Pass 1: per-sub-group min/max, so the step anchors can be chosen
+             * from the whole super-block. Two passes over 256 weights is
+             * nothing next to the dequantisation cost, and one pass cannot
+             * compute a super-block-wide maximum before emitting codes. */
+            double mn[QSB_NSUB], step[QSB_NSUB];
+            double max_step = 0.0, max_min = 0.0;
+            for (int64_t g = 0; g < QSB_NSUB; g++) {
+                double lo = 1e30, hi = -1e30;
+                for (int64_t k = 0; k < QSB_SUBGROUP; k++) {
+                    double v; memcpy(&v, &src[base + g * QSB_SUBGROUP + k], 8);
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                }
+                mn[g] = lo;
+                double st = (hi - lo) / 7.0;
+                if (!(st > 1e-30)) st = 1e-30;
+                step[g] = st;
+                if (st > max_step) max_step = st;
+                /* The offset anchor scales the sub-group MINIMUM, which is
+                 * where the grid starts. Taking the block's largest |min| is
+                 * what keeps every qm inside the signed 6-bit range. */
+                if (fabs(lo) > max_min) max_min = fabs(lo);
+            }
+            if (!(max_step > 1e-30)) max_step = 1e-30;
+            if (!(max_min  > 1e-30)) max_min  = 1e-30;
+
+            /* The STORED anchors are the block-wide maximum of what they scale,
+             * divided by the field's top value, so the largest sub-group uses
+             * the full 0..63 / -32..31 range and the rest are exact integers.
+             *
+             * That division has to live in the anchor, because the decoder
+             * reconstructs `step = d * qs` with the `d` it reads from the block.
+             * So `d` IS max_step/63, and each field is the raw ratio
+             * `step_g / d`. An earlier version stored `d = max_step` and divided
+             * at the field as well — the same division twice — which saturated
+             * every `qs` to 63 and decoded every block a factor of 63 too large
+             * (measured: the whole matrix came back as max_step * 63). */
+            double d    = max_step / 63.0;
+            double dmin = max_min  / 31.0;
+            for (int64_t g = 0; g < QSB_NSUB; g++) {
+                uint32_t qs = (uint32_t)lround(step[g] / d);
+                if (qs > 63) qs = 63;
+                long     qm = lround(mn[g] / dmin);
+                if (qm >  31) qm =  31;
+                if (qm < -32) qm = -32;
+                qsb_put6(b + 100, g, qs);
+                qsb_put6(b + 106, g, qsb_enc_qm(qm));
+            }
+
+            /* Write the anchors. These are the f16 the *encoder* used, not a
+             * re-derivation: rounding d through f16 changes every reconstructed
+             * step, so the codes below must be quantised against the rounded
+             * value or the decoder disagrees with the encoder by up to one
+             * f16 ulp per sub-group. */
+            _Float16 hd   = (_Float16)d;
+            _Float16 hdmn = (_Float16)dmin;
+            memcpy(b + 96, &hd,   2);
+            memcpy(b + 98, &hdmn, 2);
+            double d_r    = (double)hd;
+            double dmin_r = (double)hdmn;
+
+            /* Pass 2: emit the codes. The packed stream is 24 whole words per
+             * super-block, so a code never straddles a word except at the top
+             * of one — handled by the `sh > 29` carry below, which stays inside
+             * the block because the last code sits at bit 29 of the last word. */
+            for (int64_t g = 0; g < QSB_NSUB; g++) {
+                uint32_t qs = qsb_get6(b + 100, g);
+                long     qm = qsb_dec_qm(qsb_get6(b + 106, g));
+                double   st = d_r * (double)qs;
+                if (!(st > 1e-30)) st = 1e-30;
+                double   ze = dmin_r * (double)qm;
+
+                uint32_t *w32 = (uint32_t *)(void *)(b + qsb_payload_off(g));
+                for (int64_t k = 0; k < QSB_SUBGROUP; k++) {
+                    double v; memcpy(&v, &src[base + g * QSB_SUBGROUP + k], 8);
+                    double q = (v - ze) / st;
+                    long qi = lround(q);
+                    if (qi < 0) qi = 0;
+                    if (qi > 7) qi = 7;
+                    int64_t bit = k * 3;          /* within the 96-bit sub-group */
+                    int64_t w   = bit >> 5;
+                    int64_t sh  = bit & 31;
+                    w32[w] |= (uint32_t)qi << sh;
+                    if (sh > 29) {
+                        /* Sub-group payload is 3 words and code 31 ends at bit
+                         * 93, so the carry lands in word 3's low bits — which is
+                         * the NEXT sub-group's word 0 only if we let it. It
+                         * cannot: bit 93 + 3 = 96, so shifts 30 and 31 belong to
+                         * codes 10 and 21 and their carry is word w+1 = 1 and 2,
+                         * both inside this sub-group. */
+                        w32[w + 1] |= (uint32_t)qi >> (32 - sh);
+                    }
+                }
+            }
+        }
+    }
+
+    int shape[2] = {(int)dout, (int)bpr};
+    mlx_array ab = mlx_array_new_data(blk, shape, 2, MLX_UINT8);
+    free(blk);
+    void *hb = mlx_tensor_new(ab);
+    if (!hb) return NULL;
+
+    IonicArray *out = ionic_array_alloc(1);
+    ionic_array_push_i64(out, (int64_t)(intptr_t)hb);
+    return out;
+}
+
+/* Reconstruct a row-major [float64] matrix from super-blocks. */
+void *ionic_mlx_dequantize_3bit_super(void *blocks, int64_t dout, int64_t din) {
+    MlxTensor *tb = mlx_tensor_of(blocks);
+    if (!tb) return NULL;
+    if (mlx_ck(mlx_array_eval(tb->a)) != 0) return NULL;
+    const uint8_t *pb = mlx_array_data_uint8(tb->a);
+    if (!pb) return NULL;
+    if (din % QSB_WEIGHTS != 0) return NULL;
+
+    int64_t nsb = din / QSB_WEIGHTS;
+    int64_t bpr = nsb * QSB_BLOCK;
+    IonicArray *out = ionic_array_alloc(dout * din);
+    for (int64_t row = 0; row < dout; row++) {
+        for (int64_t s = 0; s < nsb; s++) {
+            const uint8_t *b = pb + row * bpr + s * QSB_BLOCK;
+            _Float16 hd, hdmn;
+            memcpy(&hd,   b + 96, 2);
+            memcpy(&hdmn, b + 98, 2);
+            double d    = (double)hd;
+            double dmin = (double)hdmn;
+            for (int64_t g = 0; g < QSB_NSUB; g++) {
+                uint32_t qs = qsb_get6(b + 100, g);
+                long     qm = qsb_dec_qm(qsb_get6(b + 106, g));
+                const uint32_t *w32 = (const uint32_t *)(const void *)(b + qsb_payload_off(g));
+                /* Both per-sub-group parameters come from fields that ARE
+                 * stored: the step from the 6-bit unsigned qs, the offset from
+                 * the 6-bit signed qm. That is the whole decode:
+                 *     w = d * qs * q_k  -  dmin * qm
+                 * Nothing here depends on a value the encoder saw and did not
+                 * write down, which is what makes the block decodable at all. */
+                double st = d    * (double)qs;
+                double ze = dmin * (double)qm;
+                for (int64_t k = 0; k < QSB_SUBGROUP; k++) {
+                    int64_t bit = k * 3;
+                    int64_t w   = bit >> 5;
+                    int64_t sh  = bit & 31;
+                    /* Read the neighbouring word only when the code straddles.
+                     * The last code of a sub-group starts at bit 29, so it is
+                     * wholly inside its own word; but the unconditional 64-bit
+                     * window would still touch the word after the payload, which
+                     * for the last sub-group is the `d` anchor. In bounds, but
+                     * reading an anchor to mask it away is a bug waiting for
+                     * someone to change the offsets. */
+                    uint64_t win = (uint64_t)w32[w];
+                    if (sh > 29) win |= (uint64_t)w32[w + 1] << 32;
+                    double q = (double)((win >> sh) & 0x7u);
+                    ionic_array_push_i64(out, d2i64(q * st + ze));
+                }
+            }
+        }
+    }
+    return out;
+}
+
 /* ── Activation-aware scaling + low-rank residual fit ────────────────────────
  *
  * Two separate ideas that share one entry point because they are always used
@@ -2167,6 +2545,11 @@ static int lowrank_fit(const double *w, int64_t dout, int64_t din, int64_t r,
     mlx_array W = mlx_array_new(), WT = mlx_array_new(), G = mlx_array_new();
     mlx_array evals = mlx_array_new(), evecs = mlx_array_new();
     mlx_array Q = mlx_array_new(), Uarr = mlx_array_new(), Varr = mlx_array_new();
+    /* Declared here, not at first use, because every early exit below jumps to
+     * `done` and `done` frees them. A declaration further down would leave them
+     * uninitialised on that path — a free() of stack garbage, which MLX turns
+     * into a crash some distance away from the actual error. */
+    mlx_array Uc = mlx_array_new(), Vc = mlx_array_new();
 
     mlx_array a_f64 = mlx_array_new_data((void *)w, (int[]){ (int)dout, (int)din },
                                          2, MLX_FLOAT64);
@@ -2178,8 +2561,16 @@ static int lowrank_fit(const double *w, int64_t dout, int64_t din, int64_t r,
         if (mlx_ck(mlx_matmul(&G, WT, W, s)) != 0) { rc = -1; goto done; }
         if (mlx_ck(mlx_linalg_eigh(&evals, &evecs, G, "L", s)) != 0) { rc = -1; goto done; }
         /* eigh returns ascending eigenvalues with the eigenvectors in the
-         * *columns* of `evecs` (verified, not assumed: see the probe in the
-         * commit message). The top-r are therefore the last r columns. */
+         * *columns* of `evecs`. The top-r are therefore the last r columns.
+         *
+         * Verified rather than assumed, because the first probe said "rows"
+         * and was wrong: it read `mlx_array_data_float32` on a slice, which
+         * returns storage order, so a non-contiguous view read out transposed
+         * and made columns look like rows. Checked instead against the
+         * theoretical optimum — for a 32x10 matrix with r=3, taking the last r
+         * columns as-is reproduces sqrt(sum of the 7 smallest eigenvalues of
+         * X^T X) = 3.535426 exactly, while the transpose reads 4.389675. The
+         * SVD is optimal only in the column reading, which settles it. */
         int nd = (int)mlx_array_ndim(evecs);
         int dim = mlx_array_shape(evecs)[0];
         if (nd != 2) { rc = -1; goto done; }
@@ -2208,11 +2599,32 @@ static int lowrank_fit(const double *w, int64_t dout, int64_t din, int64_t r,
     if (mlx_ck(mlx_array_eval(Uarr)) != 0) { rc = -1; goto done; }
     if (mlx_ck(mlx_array_eval(Varr)) != 0) { rc = -1; goto done; }
 
-    /* Copy out. mlx_array_data_float32 is only valid after eval, which the two
-     * calls above guarantee. */
+    /* Copy out.
+     *
+     * ── Materialise first; `data_float32` reads storage order ──────────────
+     *
+     * `Varr` is `Q`, and `Q` is a slice of `evecs` — a strided view, not a
+     * materialised array. `mlx_array_data_float32` hands back the underlying
+     * storage, so reading `din * r` floats from it walks the parent matrix's
+     * layout and returns the wrong numbers. Measured: the slice's columns came
+     * out with norms 0.868 / 1.108 / 1.010 instead of 1.0 / 1.0 / 1.0.
+     *
+     * The symptom was not a crash but a correction that was *orthogonal* to the
+     * residual it was supposed to approximate: cos(resid, U V^T) = -0.0006, so
+     * the rank-32 term added noise and the weight-space Frobenius error rose
+     * (39.4 -> 41.4). A truncated SVD cannot do that; only a misread SVD can.
+     *
+     * The same hazard is documented at length on `ionic_mlx_to_array` above;
+     * this function read the pointer directly and so missed it. `mlx_contiguous`
+     * is a no-op on an already-materialised array. */
+    if (mlx_ck(mlx_contiguous(&Uc, Uarr, /*allow_col_major*/ false, s)) != 0) { rc = -1; goto done; }
+    if (mlx_ck(mlx_contiguous(&Vc, Varr, /*allow_col_major*/ false, s)) != 0) { rc = -1; goto done; }
+    if (mlx_ck(mlx_array_eval(Uc)) != 0) { rc = -1; goto done; }
+    if (mlx_ck(mlx_array_eval(Vc)) != 0) { rc = -1; goto done; }
+
     {
-        const float *pu = mlx_array_data_float32(Uarr);
-        const float *pv = mlx_array_data_float32(Varr);
+        const float *pu = mlx_array_data_float32(Uc);
+        const float *pv = mlx_array_data_float32(Vc);
         if (!pu || !pv) { rc = -1; goto done; }
         for (int64_t i = 0; i < dout * r; i++) u_out[i] = (double)pu[i];
         for (int64_t i = 0; i < din  * r; i++) v_out[i] = (double)pv[i];
@@ -2223,6 +2635,7 @@ done:
     mlx_array_free(W); mlx_array_free(WT); mlx_array_free(G);
     mlx_array_free(evals); mlx_array_free(evecs);
     mlx_array_free(Q); mlx_array_free(Uarr); mlx_array_free(Varr);
+    mlx_array_free(Uc); mlx_array_free(Vc);
     return rc;
 }
 
@@ -2463,6 +2876,255 @@ void *ionic_mlx_awq_scale_input(void *x_arr, void *s_tensor) {
     return x_arr;
 }
 
+/* ── MLX's own quantisation format (quantize / dequantize / qmm / gather_qmm) ──
+ *
+ * The functions above are this project's own packers: 2-bit words, a 3-bit bit
+ * stream, and the 112-byte super-block. They exist because the question "what
+ * does 3 bits actually cost you" needed an answer this repo could measure on its
+ * own terms, and because a custom Metal kernel is easier to reason about when it
+ * owns its layout end to end.
+ *
+ * They are NOT the format a quantised checkpoint ships in. MLX has its own:
+ * `w` is packed uint32, plus a per-group `scales` and `biases` tensor, with
+ * `bits` in {2,3,4,6,8} and `group_size` typically 32 or 64. The
+ * `mlx-community` conversions of every Qwen model are in exactly this format —
+ * `model.layers.0.mlp.gate_proj.weight` is uint32 `[8960, 1120]` and
+ * `...gate_proj.scales` is f16 `[8960, 24]` for a 1536-wide model at group 64.
+ *
+ * So these five entry points matter for a different reason than the packers
+ * above: they are what lets a program *read a real checkpoint* instead of
+ * re-quantising float weights it happened to have. Reimplementing this format in
+ * Ionic would be both pointless and subtly wrong; MLX already computes it, and
+ * `mlx_gather_qmm` in particular is the fused quantised MoE matmul, which is the
+ * one piece of mixture-of-experts that is genuinely hard to write by hand.
+ *
+ * Argument conventions, which the header shapes make easy to get wrong:
+ *
+ *   - `group_size` and `bits` are `mlx_optional_int`. Ionic has no option type,
+ *     so they cross as plain int64 and are always "has_value". A caller that
+ *     wants MLX's default passes 0, which is mapped to "unset" here.
+ *
+ *   - `mode` is a string: "affine" (scales + biases) or "mxfp4". Only "affine"
+ *     is exercised by the example and the gate.
+ *
+ *   - `quantize` returns a *vector* of arrays — {w, scales, biases} — and Ionic
+ *     has no vector type, so it comes back as an `[int64]` of handles exactly
+ *     like `ionic_mlx_quantize_3bit`. The caller owns them.
+ *
+ *   - `gather_qmm` takes optional `lhs_indices` / `rhs_indices`. MoE needs
+ *     `rhs_indices` (which expert each token routes to); passing NULL means
+ *     "no gather", i.e. a plain quantised matmul.
+ *
+ * Everything is evaluated before returning where the result is read on the host,
+ * because `mlx_array_data_*` reads storage order and a lazy graph has none yet.
+ */
+
+/* Build `tokens` as an int32 index tensor from an `[int64]` Ionic array, or
+ * return `mlx_array_empty` for a NULL/empty input (MLX reads that as "no
+ * indices"). Caller must free a non-empty result. */
+static mlx_array mlx_indices_from_arr(void *idx_arr, int *out_is_empty) {
+    *out_is_empty = 1;
+    if (!idx_arr) return mlx_array_empty;
+    IonicArray *ia = (IonicArray *)idx_arr;
+    if (ia->len < 1) return mlx_array_empty;
+
+    int32_t *buf = (int32_t *)malloc((size_t)ia->len * sizeof(int32_t));
+    if (!buf) return mlx_array_empty;
+    int64_t *slots = (int64_t *)ia->data;
+    for (int64_t i = 0; i < ia->len; i++) buf[i] = (int32_t)slots[i];
+    int sh[1] = { (int)ia->len };
+    mlx_array r = mlx_array_new_data(buf, sh, 1, MLX_INT32);
+    free(buf);
+    *out_is_empty = 0;
+    return r;
+}
+
+/* Quantise `w` into MLX's packed format. Returns an `[int64]` of tensor handles
+ * {w_q, scales, biases} — three for "affine", two for "mxfp4" (no biases). The
+ * caller owns every handle. Returns NULL on failure. */
+void *ionic_mlx_quantize(void *w_h, int64_t group_size, int64_t bits, const char *mode) {
+    ionic_mlx_init();
+    MlxTensor *t = mlx_tensor_of(w_h);
+    if (!t) return NULL;
+
+    mlx_optional_int gs;
+    gs.value = (int)group_size;
+    gs.has_value = group_size > 0;
+    mlx_optional_int b;
+    b.value = (int)bits;
+    b.has_value = bits > 0;
+
+    mlx_vector_array out = mlx_vector_array_new();
+    int rc = mlx_ck(mlx_quantize(&out, t->a, gs, b,
+                                 (mode && *mode) ? mode : "affine",
+                                 mlx_array_empty, pool_stream(t->pool)));
+    if (rc != 0) { mlx_vector_array_free(out); return NULL; }
+
+    size_t n = mlx_vector_array_size(out);
+    if (n < 1) { mlx_vector_array_free(out); return NULL; }
+
+    IonicArray *res = ionic_array_alloc((int64_t)n);
+    for (size_t i = 0; i < n; i++) {
+        mlx_array a = mlx_array_new();
+        if (mlx_ck(mlx_vector_array_get(&a, out, i)) != 0) {
+            mlx_array_free(a);
+            continue;
+        }
+        void *h = mlx_tensor_new_at(a, t->pool);
+        if (h) ionic_array_push_i64(res, (int64_t)(intptr_t)h);
+    }
+    mlx_vector_array_free(out);
+    return res;
+}
+
+/* Dequantise a packed matrix back to a dense tensor of `dtype` (IONIC_DT_*).
+ * `biases` may be NULL. Returns a tensor handle or NULL. */
+void *ionic_mlx_dequantize(void *w_h, void *scales_h, void *biases_h,
+                           int64_t group_size, int64_t bits, const char *mode,
+                           int64_t dtype) {
+    ionic_mlx_init();
+    MlxTensor *tw = mlx_tensor_of(w_h);
+    MlxTensor *ts = mlx_tensor_of(scales_h);
+    if (!tw || !ts) return NULL;
+    mlx_array tb = mlx_array_empty;
+    MlxTensor *tbf = NULL;
+    if (biases_h) {
+        tbf = mlx_tensor_of(biases_h);
+        if (!tbf) return NULL;
+        tb = tbf->a;
+    }
+
+    mlx_optional_int gs;
+    gs.value = (int)group_size;
+    gs.has_value = group_size > 0;
+    mlx_optional_int b;
+    b.value = (int)bits;
+    b.has_value = bits > 0;
+    mlx_optional_dtype dt;
+    dt.value = ionic_dtype_to_mlx(dtype);
+    dt.has_value = 1;
+
+    mlx_array r = mlx_array_new();
+    if (mlx_ck(mlx_dequantize(&r, tw->a, ts->a, tb, gs, b,
+                              (mode && *mode) ? mode : "affine",
+                              mlx_array_empty, dt, pool_stream(tw->pool))) != 0) {
+        mlx_array_free(r);
+        return NULL;
+    }
+    return mlx_tensor_new_at(r, tw->pool);
+}
+
+/* Quantised matmul: y = x @ dequant(w) (or wᵀ), without materialising w.
+ *
+ * `transpose` follows MLX: true means w is `[out, in]` (the usual checkpoint
+ * layout, so y = x·wᵀ), false means `[in, out]`. */
+void *ionic_mlx_quantized_matmul(void *x_h, void *w_h, void *scales_h, void *biases_h,
+                                 int64_t transpose, int64_t group_size, int64_t bits,
+                                 const char *mode) {
+    ionic_mlx_init();
+    MlxTensor *tx = mlx_tensor_of(x_h);
+    MlxTensor *tw = mlx_tensor_of(w_h);
+    MlxTensor *ts = mlx_tensor_of(scales_h);
+    if (!tx || !tw || !ts) return NULL;
+    mlx_array tb = mlx_array_empty;
+    if (biases_h) {
+        MlxTensor *tbf = mlx_tensor_of(biases_h);
+        if (!tbf) return NULL;
+        tb = tbf->a;
+    }
+
+    mlx_optional_int gs;
+    gs.value = (int)group_size;
+    gs.has_value = group_size > 0;
+    mlx_optional_int b;
+    b.value = (int)bits;
+    b.has_value = bits > 0;
+
+    mlx_array r = mlx_array_new();
+    if (mlx_ck(mlx_quantized_matmul(&r, tx->a, tw->a, ts->a, tb,
+                                    transpose != 0, gs, b,
+                                    (mode && *mode) ? mode : "affine",
+                                    pool_stream(tx->pool))) != 0) {
+        mlx_array_free(r);
+        return NULL;
+    }
+    return mlx_tensor_new_at(r, tx->pool);
+}
+
+/* Plain matmul with an optional gather on either side.
+ *
+ * `lhs_idx` / `rhs_idx` are `[int64]` arrays of int32 indices, or 0 for none.
+ * This is the unquantised half of `gather_qmm`; MoE routing uses it when the
+ * experts are dense. */
+void *ionic_mlx_gather_mm(void *x_h, void *w_h, void *lhs_idx, void *rhs_idx,
+                          int64_t sorted) {
+    ionic_mlx_init();
+    MlxTensor *tx = mlx_tensor_of(x_h);
+    MlxTensor *tw = mlx_tensor_of(w_h);
+    if (!tx || !tw) return NULL;
+
+    int le = 1, re = 1;
+    mlx_array li = mlx_indices_from_arr(lhs_idx, &le);
+    mlx_array ri = mlx_indices_from_arr(rhs_idx, &re);
+
+    mlx_array r = mlx_array_new();
+    int rc = mlx_ck(mlx_gather_mm(&r, tx->a, tw->a,
+                                  le ? mlx_array_empty : li,
+                                  re ? mlx_array_empty : ri,
+                                  sorted != 0, pool_stream(tx->pool)));
+    if (!le) mlx_array_free(li);
+    if (!re) mlx_array_free(ri);
+    if (rc != 0) { mlx_array_free(r); return NULL; }
+    return mlx_tensor_new_at(r, tx->pool);
+}
+
+/* The fused quantised MoE matmul: y = gather(x @ dequant(w)ᵀ) selected per token.
+ *
+ * `rhs_idx` says which expert (i.e. which slice of `w`) each token routes to.
+ * This is the single most important op for mixture-of-experts: doing it by hand
+ * means a gather, a per-expert loop and a scatter-add, and the selection-matrix
+ * construction that works for a small test costs O(experts) dense compute at 128
+ * experts, which is exactly what MoE exists to avoid. */
+void *ionic_mlx_gather_qmm(void *x_h, void *w_h, void *scales_h, void *biases_h,
+                           void *lhs_idx, void *rhs_idx,
+                           int64_t transpose, int64_t group_size, int64_t bits,
+                           const char *mode, int64_t sorted) {
+    ionic_mlx_init();
+    MlxTensor *tx = mlx_tensor_of(x_h);
+    MlxTensor *tw = mlx_tensor_of(w_h);
+    MlxTensor *ts = mlx_tensor_of(scales_h);
+    if (!tx || !tw || !ts) return NULL;
+    mlx_array tb = mlx_array_empty;
+    if (biases_h) {
+        MlxTensor *tbf = mlx_tensor_of(biases_h);
+        if (!tbf) return NULL;
+        tb = tbf->a;
+    }
+
+    int le = 1, re = 1;
+    mlx_array li = mlx_indices_from_arr(lhs_idx, &le);
+    mlx_array ri = mlx_indices_from_arr(rhs_idx, &re);
+
+    mlx_optional_int gs;
+    gs.value = (int)group_size;
+    gs.has_value = group_size > 0;
+    mlx_optional_int b;
+    b.value = (int)bits;
+    b.has_value = bits > 0;
+
+    mlx_array r = mlx_array_new();
+    int rc = mlx_ck(mlx_gather_qmm(&r, tx->a, tw->a, ts->a, tb,
+                                   le ? mlx_array_empty : li,
+                                   re ? mlx_array_empty : ri,
+                                   transpose != 0, gs, b,
+                                   (mode && *mode) ? mode : "affine",
+                                   sorted != 0, pool_stream(tx->pool)));
+    if (!le) mlx_array_free(li);
+    if (!re) mlx_array_free(ri);
+    if (rc != 0) { mlx_array_free(r); return NULL; }
+    return mlx_tensor_new_at(r, tx->pool);
+}
+
 #else  /* !IONIC_MLX_ACTIVE — Linux / non-Apple, or MLX not requested */
 
 /* Every MLX entry point exists on every platform so Ionic programs that use
@@ -2659,6 +3321,12 @@ void   *ionic_mlx_dequantize_3bit(void *c, void *s, void *z,
     (void)c; (void)s; (void)z; (void)dout; (void)din; (void)g;
     mlx_kernel_unavailable(); return NULL;
 }
+void   *ionic_mlx_quantize_3bit_super(void *w, int64_t dout, int64_t din) {
+    (void)w; (void)dout; (void)din; mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_dequantize_3bit_super(void *b, int64_t dout, int64_t din) {
+    (void)b; (void)dout; (void)din; mlx_kernel_unavailable(); return NULL;
+}
 void   *ionic_mlx_quantize_awq_lowrank(void *w, void *xs, int64_t dout,
                                        int64_t din, int64_t g, int64_t r,
                                        int64_t b, int64_t a) {
@@ -2667,6 +3335,34 @@ void   *ionic_mlx_quantize_awq_lowrank(void *w, void *xs, int64_t dout,
 }
 void   *ionic_mlx_awq_scale_input(void *x, void *s) {
     (void)s; return x;   /* identity: no scales exist without a backend */
+}
+
+/* MLX's native quantisation surface. Same "present but unavailable" contract as
+ * everything else here, so a program that names these still links on a platform
+ * without MLX and reports at runtime instead of failing to link. */
+void   *ionic_mlx_quantize(void *w, int64_t gs, int64_t bits, const char *mode) {
+    (void)w; (void)gs; (void)bits; (void)mode; mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_dequantize(void *w, void *sc, void *bi,
+                             int64_t gs, int64_t bits, const char *mode, int64_t dt) {
+    (void)w; (void)sc; (void)bi; (void)gs; (void)bits; (void)mode; (void)dt;
+    mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_quantized_matmul(void *x, void *w, void *sc, void *bi,
+                                   int64_t tr, int64_t gs, int64_t bits, const char *mode) {
+    (void)x; (void)w; (void)sc; (void)bi; (void)tr; (void)gs; (void)bits; (void)mode;
+    mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_gather_mm(void *x, void *w, void *li, void *ri, int64_t sorted) {
+    (void)x; (void)w; (void)li; (void)ri; (void)sorted;
+    mlx_kernel_unavailable(); return NULL;
+}
+void   *ionic_mlx_gather_qmm(void *x, void *w, void *sc, void *bi,
+                             void *li, void *ri, int64_t tr, int64_t gs,
+                             int64_t bits, const char *mode, int64_t sorted) {
+    (void)x; (void)w; (void)sc; (void)bi; (void)li; (void)ri;
+    (void)tr; (void)gs; (void)bits; (void)mode; (void)sorted;
+    mlx_kernel_unavailable(); return NULL;
 }
 
 #endif /* !IONIC_MLX_ACTIVE */

@@ -40,6 +40,11 @@
 # Agent task-tracking scratch files
 .nanocoder/
 
+# Python bytecode from the fixture generators (scripts/gen_tiny_gpt.py,
+# scripts/examples_gen.py). The generators are checked in; their cache is not.
+__pycache__/
+*.pyc
+
 # After publishing one model, no more
 models/
 

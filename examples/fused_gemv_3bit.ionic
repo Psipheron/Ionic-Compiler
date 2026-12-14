@@ -26,8 +26,17 @@
 //      `ionic_mlx_quantize_3bit` in src/ionic_runtime_mlx.inc).
 //
 //   2. Rank 32 instead of 8. The residual left by 3-bit rounding is smaller but
-//      no less structured; rank 32 is what makes the 3-bit codes good enough to
-//      ship, which is why the two changes go together.
+//      no less structured. What this buys is smaller than the comment here used
+//      to claim ("rank 32 is what makes the codes good enough to ship"): on this
+//      data rank 8 is no better than skipping the correction entirely, and rank
+//      32 gains about 3% over both. It is printed in Stage 3b rather than
+//      asserted. Treat the direction as real and the magnitude as modest.
+//
+//      One caveat on the metric: the fit minimises the Frobenius norm of the
+//      weight error, while the number below is max-error over the output. Those
+//      are different objectives, so a small rank that helps in L2 can look flat
+//      or slightly negative here. The Frobenius check is the one that tests the
+//      fit; this one tests the thing a kernel actually feeds.
 //
 //   3. AWQ-style per-input-channel scaling. Not every column of W matters
 //      equally: a column whose activations are always near zero can be
@@ -408,6 +417,29 @@ fn main() -> int64 {
     println("");
     println(format("alpha = 0.0  end-to-end relative error {}", float64_to_str(e_plain)));
     println(format("alpha = 0.5  end-to-end relative error {}", float64_to_str(e_awq)));
+
+    // ── Stage 3b: what the low-rank correction is worth ──────────────────────
+    //
+    // The header above claims two things about rank R — that "rank 32 is what
+    // makes the 3-bit codes good enough", and that each of the three changes is
+    // "measured below rather than asserted". Neither was printed, so neither
+    // was checkable, and the reason it went unnoticed is worth recording: the
+    // fit was reading its singular vectors out of a strided view, so the
+    // correction came out orthogonal to the residual it was supposed to
+    // approximate (cos ~ -0.0006) and *raised* the error. Nothing failed; the
+    // PASS line still printed. See the note on `lowrank_fit` in
+    // src/ionic_runtime_mlx.inc.
+    //
+    // `contract_gemv` with rank 0 skips the correction entirely, so the first
+    // two rows are codes-only against codes + rank 32 with everything else
+    // fixed. The rank-8 row is the specific claim: rank 32 should beat it.
+    let e_r0 = rel_err(contract_gemv(q_awq, x_awq, DOUT, DIN, 0), y_true);
+    let e_r8 = rel_err(contract_gemv(q_awq, x_awq, DOUT, DIN, 8), y_true);
+    println("");
+    println(format("low-rank correction: codes only  {}", float64_to_str(e_r0)));
+    println(format("                     rank 8      {}", float64_to_str(e_r8)));
+    println(format("                     rank {}      {}", int64_to_str(RK),
+                   float64_to_str(e_awq)));
 
     // ── Stage 4: build and dispatch the kernel ───────────────────────────────
     let shape_x = [DIN];

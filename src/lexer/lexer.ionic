@@ -92,6 +92,34 @@ fn lx_read_digits(Lexer lx) -> string {
     return s;
 }
 
+fn lx_at(Lexer lx, int64 off) -> int64 {
+    if (lx.pos + off >= lx.slen) { return -1; }
+    return str_index(lx.src, lx.pos + off);
+}
+
+fn lx_at_exponent(Lexer lx) -> bool {
+    let c = lx_peek(lx);
+    if (c != CH_e_LO && c != CH_e_LO - 32) { return false; }
+    mut off = 1;
+    let c1 = lx_at(lx, 1);
+    if (c1 == CH_PLUS || c1 == CH_MINUS) { off = 2; }
+    return is_digit(lx_at(lx, off));
+}
+
+fn lx_take_exponent(Lexer lx, string fstr) -> string {
+    if (!lx_at_exponent(lx)) { return fstr; }
+    mut out = fstr;
+    out = str_concat(out, char_to_str(lx_advance(lx)));
+    let c = lx_peek(lx);
+    if (c == CH_PLUS || c == CH_MINUS) {
+        out = str_concat(out, char_to_str(lx_advance(lx)));
+    }
+    while (is_digit(lx_peek(lx))) {
+        out = str_concat(out, char_to_str(lx_advance(lx)));
+    }
+    return out;
+}
+
 fn is_hex_digit(int64 c) -> bool {
     return (c >= CH_0 && c <= CH_9) ||
            (c >= CH_A_UP && c <= CH_F_UP) ||
@@ -258,18 +286,27 @@ fn lex_global(string src) -> int64 {
                         if (lx_peek(lx) == CH_DOT && is_digit(lx_peek2(lx))) {
                             lx_advance(lx);
                             let frac_part = lx_read_digits(lx);
-                            let fstr = str_concat(str_concat(int_part, "."), frac_part);
+                            let fstr = lx_take_exponent(lx, str_concat(str_concat(int_part, "."), frac_part));
                             push(g_tok_kinds, TOK_FLOAT_LIT);
                             push(g_tok_ivals, 0);
                             push(g_tok_svals, fstr);
                             push(g_tok_lines, tk_line);
                             push(g_tok_cols,  tk_col);
                         } else {
-                            push(g_tok_kinds, TOK_INT_LIT);
-                            push(g_tok_ivals, str_to_int64(int_part));
-                            push(g_tok_svals, int_part);
-                            push(g_tok_lines, tk_line);
-                            push(g_tok_cols,  tk_col);
+                            if (lx_at_exponent(lx)) {
+                                let f2 = lx_take_exponent(lx, str_concat(int_part, ".0"));
+                                push(g_tok_kinds, TOK_FLOAT_LIT);
+                                push(g_tok_ivals, 0);
+                                push(g_tok_svals, f2);
+                                push(g_tok_lines, tk_line);
+                                push(g_tok_cols,  tk_col);
+                            } else {
+                                push(g_tok_kinds, TOK_INT_LIT);
+                                push(g_tok_ivals, str_to_int64(int_part));
+                                push(g_tok_svals, int_part);
+                                push(g_tok_lines, tk_line);
+                                push(g_tok_cols,  tk_col);
+                            }
                         }
                         }
                     } else {

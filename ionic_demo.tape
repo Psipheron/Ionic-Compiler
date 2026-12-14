@@ -73,7 +73,7 @@ Sleep 900ms
 # stage — lex, parse, check, optimise, emit ARM64 — is Ionic.
 Type "#"
 Space
-Type "Act 1 — it builds itself"
+Type "it builds itself - fast"
 Enter
 Sleep 700ms
 
@@ -85,7 +85,7 @@ Sleep 900ms
 Sleep 1200ms
 Type "#"
 Space
-Type "Act 2 — and the result is bit-identical"
+Type "And the result is bit-identical"
 Enter
 Sleep 600ms
 Type "./build.sh --verify-self-hosting"
@@ -100,7 +100,7 @@ Sleep 1000ms
 Sleep 1600ms
 Type "#"
 Space
-Type "Act 3 — placement is a type, not a convention"
+Type "Placement is a type, not a convention"
 Enter
 Sleep 600ms
 

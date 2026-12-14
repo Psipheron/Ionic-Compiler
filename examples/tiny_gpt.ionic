@@ -1,0 +1,35 @@
+// End-to-end decoder-only transformer: load safetensors weights, run a real
+// forward pass, and greedily generate. The reference model is 2 layers, 2
+// heads, d=16, vocab=32 — small enough to check by hand, but structurally the
+// same computation a 7B model does.
+//
+// Checked against testdata/tiny_gpt/expected.txt, which scripts/gen_tiny_gpt.py
+// writes from an independent numpy implementation of the same equations.
+import "../lib/nn.ionic";
+
+fn main() -> int64 {
+    let weights = mlx_load_safetensors("testdata/tiny_gpt/weights.safetensors");
+    if (weights == 0) {
+        println(str_concat("failed to load weights: ", mlx_last_error()));
+        return 1;
+    }
+
+    let cfg = NnConfig {
+        n_layer: 2, n_head: 2, n_embd: 16, n_ff: 64,
+        vocab: 32, eps: 0.00001, rope_base: 10000.0,
+    };
+    let m = nn_load(weights, cfg);
+
+    let prompt: [int64] = [1, 5, 9, 14];
+    let caches = nn_kv_init(cfg);
+    let out = nn_generate(m, caches, prompt, 8);
+
+    mut i = 0;
+    mut line = "generated:";
+    while (i < len(out)) {
+        line = str_concat(line, str_concat(" ", int64_to_str(out[i])));
+        i = i + 1;
+    }
+    println(line);
+    return 0;
+}

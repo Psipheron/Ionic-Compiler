@@ -1,0 +1,17 @@
+{
+  "n_layer": 2,
+  "n_head": 2,
+  "n_embd": 16,
+  "n_ff": 64,
+  "vocab": 32,
+  "n_ctx": 16,
+  "eps": 1e-05,
+  "rope_base": 10000.0,
+  "prompt": [
+    1,
+    5,
+    9,
+    14
+  ],
+  "n_generate": 8
+}

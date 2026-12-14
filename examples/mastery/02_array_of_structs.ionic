@@ -13,8 +13,10 @@
 // It could not be fixed by widening a checker type code, because `[P]`
 // collapses to the single code TY_STRUCT — the *name* is gone. So the element
 // struct name is carried in its own codegen column (`local_arr_stype`),
-// populated from the annotation, from the literal's first element, and from an
-// array parameter's type. This file exercises all three.
+// populated from the annotation, from the literal's first element, from an
+// array parameter's type, from a function's return type, and from a struct
+// field's type. This file exercises all five, because each is a separate way
+// into that column and the last two were each missing at some point.
 //
 // Run:
 //   ./ionic_new examples/mastery/02_array_of_structs.ionic -o /tmp/a && /tmp/a
@@ -28,6 +30,26 @@ fn sum_b([P] xs) -> int64 {
     mut i = 0;
     while (i < len(xs)) { t = t + xs[i].b; i = i + 1; }
     return t;
+}
+
+// (4) A function *returning* `[P]`. A TY_* code cannot name a struct, so
+// `-> [P]` used to record an empty element type: `let ps = build()` had no
+// struct name, `ps[i].b` resolved against nothing, and every field read the
+// first one — the two elements below printed 11,11,11 and 44,44,44. The
+// element type is now the struct's *name*, carried through `fn_ret_svs`
+// (checker) and into `local_arr_stype` (codegen).
+fn build() -> [P] {
+    return [P { a: 11, b: 22, c: 33 }, P { a: 44, b: 55, c: 66 }];
+}
+
+// (5) An array reached through a *struct field*: `NnModel.layers` is the shape
+// that made this matter. The field's type is `[P]`, so the field's sv column
+// has to carry the element struct's name rather than a code, or `w.items[0].b`
+// reads field 0 exactly as the two cases above did.
+struct Box { items: [P], n: int64 }
+
+fn make_box() -> Box {
+    return Box { items: [P { a: 100, b: 200, c: 300 }], n: 1 };
 }
 
 fn main() -> int64 {
@@ -54,6 +76,18 @@ fn main() -> int64 {
     let lit = [P { a: 7, b: 8, c: 9 }, P { a: 1, b: 2, c: 3 }];
     println(str_concat("lit[0].b  = ", int64_to_str(lit[0].b)));   // 8
     println(str_concat("lit[1].c  = ", int64_to_str(lit[1].c)));   // 3
+
+    // (4) A returned `[P]`. Both elements are checked: the old failure read
+    // each element's *first* field, so element 1 printed 44,44,44.
+    let ps = build();
+    println(str_concat("ps[0].b   = ", int64_to_str(ps[0].b)));    // 22
+    println(str_concat("ps[1].b   = ", int64_to_str(ps[1].b)));    // 55
+    println(str_concat("ps[1].c   = ", int64_to_str(ps[1].c)));    // 66
+
+    // (5) The same, one level deeper: through a struct field.
+    let w = make_box();
+    println(str_concat("w.items[0].b = ", int64_to_str(w.items[0].b))); // 200
+    println(str_concat("w.items[0].c = ", int64_to_str(w.items[0].c))); // 300
 
     return 0;
 }

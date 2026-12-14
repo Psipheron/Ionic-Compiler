@@ -134,6 +134,152 @@ jobs:
       - name: Array RC — aliasing and escapes are memory-safe
         run: ./scripts/arr_rc_check.sh
 
+      # ── Super-block 3-bit format gate ────────────────────────────────────
+      # The 112-byte super-block format (src/ionic_runtime_mlx.inc) is two
+      # halves of one arithmetic: a packer and a decoder that must agree about a
+      # byte layout. Nothing compared them, and the failure mode is silent — an
+      # early draft did not store the offset anchor at all and a later one
+      # divided the step by the anchor twice, so every block decoded to
+      # `max_step * 63`. Both compiled, both ran, both produced a wrong matrix.
+      #
+      # scripts/qsb_check.sh builds scripts/qsbprobe.c (which includes the
+      # runtime TU, so it cannot drift from the code it checks) under ASan +
+      # UBSan and asserts the packed size and the round-trip error against the
+      # 3-bit rounding floor, across the weight distributions that break the
+      # two-field scheme — including the all-positive case the signed offset
+      # field exists for.
+      #
+      # It needs a real MLX backend and skips loudly where there is none, rather
+      # than passing a stub that returns NULL for every case.
+      - name: 3-bit super-block — packed size and round trip
+        run: ./scripts/qsb_check.sh
+
+      # ── End-to-end transformer forward pass ──────────────────────────────
+      # Everything above this point checks a *primitive*. This is the only step
+      # that runs a whole model and compares its numbers against an independent
+      # implementation, which is what catches the class of bug that compiles,
+      # links and exits 0 while computing the wrong thing: an axis transposed
+      # between `mlx_sdpa` and the residual stream, a RoPE layout that disagrees
+      # with the reference, a causal mask aligned the wrong way.
+      #
+      # scripts/gen_tiny_gpt.py is a decoder-only transformer written directly
+      # in numpy — same equations, no shared code with lib/nn.ionic — and it
+      # emits the weights, the config and the expected logits.
+      # examples/tiny_gpt.ionic is the Ionic side. The script asserts the greedy
+      # continuation AND all 32 logits, because untrained weights make greedy
+      # decode collapse to one token: a broken forward pass could pick the same
+      # token and a sequence-only check would pass.
+      #
+      # Needs a real MLX backend; skips loudly without one.
+      - name: Transformer — forward pass matches a numpy reference
+        run: ./scripts/tiny_gpt_check.sh
+
+      # ── Low-rank correction: does it approximate what it claims to? ──────
+      # `lowrank_fit` (src/ionic_runtime_mlx.inc) slices the top-r singular
+      # vectors out of `mlx_linalg_eigh` and copies them home. That slice is a
+      # STRIDED VIEW, and `mlx_array_data_float32` returns storage order, not
+      # logical order — so the copy read the wrong numbers and every factor came
+      # back transposed-and-interleaved.
+      #
+      # Nothing failed. The shapes were right, the error magnitude looked
+      # plausible, and fused_gemv_3bit.ionic still printed its PASS line because
+      # it compares the kernel against a reference built from the *same* broken
+      # U and V — both sides wrong together, and in agreement. What was actually
+      # happening is that the "correction" was orthogonal to the residual it was
+      # supposed to approximate (cos = -0.0006) and made the error slightly
+      # worse. A truncated SVD is the optimal rank-r approximation; it cannot do
+      # that. Only a misread one can.
+      #
+      # This is the same class of defect the other gates in this file exist for,
+      # and the same reason they assert on output rather than exit status: no
+      # exit code can see a wrong number that is the right shape.
+      #
+      # scripts/lowrankprobe.c includes the runtime TU directly (like
+      # qsbprobe.c), so it tests the shipped `lowrank_fit` and cannot drift from
+      # it. It asserts orthonormality, that cos(A, U V^T) equals its predicted
+      # value, that the correction reduces the Frobenius error, and that a
+      # higher rank never does worse. Verified to fail on the pre-fix code.
+      #
+      # Needs a real MLX backend; skips loudly without one.
+      - name: Low-rank correction approximates the residual it repairs
+        run: ./scripts/lowrank_check.sh
+
+      # ── MLX-native quantisation builtins ─────────────────────────────────
+      # `quantize`, `dequantize`, `quantized_matmul`, `gather_mm` and
+      # `gather_qmm` are thin wrappers over mlx-c, and thin wrappers fail
+      # without saying so: an argument in the wrong position still compiles and
+      # still returns a correctly-shaped array, `transpose = 0` where the layout
+      # wants 1 computes a different product, and a dropped parameter shifts
+      # every later argument along by one while the types happen to line up.
+      #
+      # None of those throw and all of them return the right shape, so the only
+      # thing that catches them is comparing numbers against an independently
+      # computed answer. scripts/mlxquantprobe.c (which includes the runtime TU,
+      # like qsbprobe.c and lowrankprobe.c) quantises and dequantises at 2/4/8
+      # bits against a tolerance derived from each group's actual range, checks
+      # the fused quantised matmul against its unfused equivalent, and checks
+      # that gather_mm routes each token to the expert its index names.
+      #
+      # Needs a real MLX backend; skips loudly without one.
+      - name: MLX quantisation — round trip, fused matmul, expert gather
+        run: ./scripts/mlxquant_check.sh
+
+      # ── Float literals: exponent notation, on both backends ──────────────
+      # `1e9` lexed as the integer `1` followed by the identifier `e9` on BOTH
+      # backends, so `1e-9` — a perfectly ordinary decay constant — could not be
+      # written at all. The parser already valued floats via `strtod`, which
+      # handles exponents; only the scanning loop stopped at the mantissa.
+      #
+      # The two lexers are separate implementations (src/lexer/lexer.ionic and
+      # src/lexer.rs), so this step is what stops them drifting: it compiles and
+      # runs the same file through both and requires identical output. The
+      # rejection cases matter as much as the accepted ones — `1e` must not
+      # become a float with a missing exponent, because that turns a typo into a
+      # silently zero-valued constant.
+      - name: Float literals — exponent notation agrees across backends
+        run: |
+          cat > /tmp/expo.ionic <<'EOF'
+          fn main() -> int64 {
+              if (!(1e9 == 1000000000.0)) { println("bad 1e9");    return 1; }
+              if (!(1E9 == 1000000000.0)) { println("bad 1E9");    return 1; }
+              if (!(1.5e3 == 1500.0))     { println("bad 1.5e3");  return 1; }
+              if (!(2e-7 == 0.0000002))   { println("bad 2e-7");   return 1; }
+              if (!(2E+7 == 20000000.0))  { println("bad 2E+7");   return 1; }
+              if (!(1e-9 > 0.0))          { println("bad 1e-9");     return 1; }
+              if (!(1e-9 < 1e-8))         { println("bad 1e-9 order"); return 1; }
+              // literals that were already legal must be untouched
+              if (!(3.5 == 3.5))          { println("bad 3.5");    return 1; }
+              if (!(1.0 == 1.0))          { println("bad 1.0");    return 1; }
+              if (!(0x10 == 16))          { println("bad 0x10");   return 1; }
+              if (1e9 != 1E9)             { println("E/e disagree"); return 0; }
+              println("float literals ok");
+              return 0;
+          }
+          EOF
+
+          ./ionic_new /tmp/expo.ionic -o /tmp/expo_native
+          ./target/release/ionic /tmp/expo.ionic -o /tmp/expo_rust
+          a=$(/tmp/expo_native); b=$(/tmp/expo_rust)
+          echo "native: $a"
+          echo "rust:   $b"
+          [ "$a" = "float literals ok" ] || (echo "native backend rejected or mis-valued a literal"; exit 1)
+          [ "$a" = "$b" ] || (echo "the two lexers disagree about float literals"; exit 1)
+
+          # Rejection cases: a malformed exponent must be an error, not a float.
+          # `2>/dev/null` and the explicit `&&`/`||` keep the diagnostic text out
+          # of the variable — a bare `$(cmd)` captures stderr into it, which
+          # would make two identical rejections compare unequal.
+          for bad in '1e' '1efoo' '1e+' '1e-'; do
+            printf 'fn main() -> int64 { let a = %s; return 0; }\n' "$bad" > /tmp/badfloat.ionic
+            if ./ionic_new /tmp/badfloat.ionic -o /tmp/badfloat >/dev/null 2>&1; then
+              echo "'$bad' was accepted as a number; it must be rejected"; exit 1
+            fi
+            if ./target/release/ionic /tmp/badfloat.ionic -o /tmp/badfloat2 >/dev/null 2>&1; then
+              echo "'$bad' was accepted by the Rust backend; it must be rejected"; exit 1
+            fi
+          done
+          echo "malformed exponents rejected by both backends"
+
       # ── Runtime conformance ─────────────────────────────────────────────
       # Runs the same probes through both backends and compares each program's
       # output against the `// Expected:` lines in its own header. The set is
@@ -283,6 +429,32 @@ jobs:
           echo "$out" | grep -qx "param: alice"             || (echo "string parameter printed as a number"; exit 1)
           echo "$out" | grep -qx "scores\[1\]     -> 3.5"   || (echo "float element not printed as a float"; exit 1)
           echo "$out" | grep -qx "counts\[0\]     -> 7"     || (echo "int element not printed as an int"; exit 1)
+
+      # ── field access through an element, on all five paths ───────────────
+      # `ls[i].b` used to read field 0 for every element: the codegen type
+      # oracle had no case for an element load, so `st_field_offset` had no
+      # struct to look the field up in. A TY_* code cannot name a struct — `[P]`
+      # collapses to TY_STRUCT — so the element struct's *name* lives in its own
+      # column and has to be filled from every path that can produce a `[P]`:
+      # an annotation, an unannotated literal, an array parameter, a function's
+      # return type, and a struct field's type. The last two were missing, and
+      # `build() -> [P]` printed 11,11,11 / 44,44,44 while `m.layers[i].q` read
+      # field 0 through the model struct.
+      #
+      # Output is asserted, not exit status: the bug exited 0 and printed
+      # numbers.
+      - name: Struct element fields — annotation, literal, param, return, field
+        run: |
+          ./ionic_new examples/mastery/02_array_of_structs.ionic -o /tmp/aos
+          out=$(/tmp/aos)
+          echo "$out"
+          echo "$out" | grep -qx "ls\[1\].b   = 2"    || (echo "annotated binding: field read 0"; exit 1)
+          echo "$out" | grep -qx "lit\[1\].c  = 3"    || (echo "unannotated literal: field read 0"; exit 1)
+          echo "$out" | grep -qx "sum_b(ls) = 7"      || (echo "array parameter: field read 0"; exit 1)
+          echo "$out" | grep -qx "ps\[1\].b   = 55"   || (echo "returned [P]: field read 0"; exit 1)
+          echo "$out" | grep -qx "ps\[1\].c   = 66"   || (echo "returned [P]: field read 0"; exit 1)
+          echo "$out" | grep -qx "w.items\[0\].b = 200" || (echo "struct field of type [P]: field read 0"; exit 1)
+          echo "$out" | grep -qx "w.items\[0\].c = 300" || (echo "struct field of type [P]: field read 0"; exit 1)
 
       # ── model RAII: exactly one free per owned model ─────────────────────
       # The destructor must have a single emit point. Emitting it both at the

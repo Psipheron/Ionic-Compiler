@@ -1,0 +1,373 @@
+/// A decoder-only transformer in ordinary Ionic, on top of the MLX tensor
+/// primitives.
+///
+/// Import it by path, not by module name:
+///
+///     import "../lib/nn.ionic";
+///
+/// The resolver only looks in `lib/` for modules whose first segment is `std`
+/// (see the header of src/imports.ionic), so `import nn.*;` does not find this
+/// file. A path import is resolved relative to the importing file, which is why
+/// the spelling above is correct from `examples/` and `scripts/`.
+///
+/// What this is
+/// ------------
+/// The layer that turns the MLX *primitives* (matmul, rms_norm, rope, sdpa,
+/// take, softmax) into a *model*: token embedding, per-block causal
+/// self-attention with a KV cache, SwiGLU feed-forward, a tied LM head, and a
+/// greedy decode loop. Nothing here is a new runtime feature; it is the
+/// assembly the runtime deliberately does not contain ("the brick, not the
+/// building" — see the header of src/ionic_runtime_mlx.inc).
+///
+/// Layout conventions, and why
+/// ---------------------------
+/// Tensors cross this API as `tensor@cpu` handles. A sequence is always
+/// `[T, d]` (time-major, one row per position), which is what every matmul
+/// against a `[out, in]` weight wants after a transpose. Attention reshapes to
+/// MLX's `[B, H, T, D]` for `mlx_sdpa` and back.
+///
+/// Two conventions in the underlying primitives are NOT the ones a reader would
+/// guess from the names, and both are load-bearing here:
+///
+///   * `mlx_rope(traditional = 1)` is the INTERLEAVED rotation (pairs
+///     (2i, 2i+1)); `traditional = 0` is the half-split (GPT-NeoX) form. This
+///     is the reverse of the usual naming. Verified against a numpy reference:
+///     with traditional=1 the output matches the interleaved formula exactly.
+///     This module therefore passes 1.
+///
+///   * `mlx_sdpa` requires a real head count and the `[B, H, T, D]` shape. Given
+///     `H = 1` it is a no-op that returns its input; the reshape this module
+///     does always produces a real `H`, so that trap is avoided by construction.
+///
+/// The weights are read from a safetensors dict with this key layout (the one
+/// scripts/gen_tiny_gpt.py writes, and the one a HF export maps onto trivially):
+///
+///     wte                      [vocab, d]   embedding, also the tied LM head
+///     final_norm               [d]
+///     l<i>.attn_norm           [d]
+///     l<i>.attn_q/.attn_k/.attn_v/.attn_o   [d, d]
+///     l<i>.mlp_norm            [d]
+///     l<i>.mlp_gate/.mlp_up    [n_ff, d]
+///     l<i>.mlp_down            [d, n_ff]
+///
+/// Linear layers store weights as `[out, in]`, so a forward pass is
+/// `x @ W^T`. That is the PyTorch/HF convention; the transpose happens once,
+/// in `nn_linear`, rather than at every call site.
+///
+/// No error checking on tensor handles
+/// -----------------------------------
+/// Ionic has no null literal and cannot compare a `tensor` against anything,
+/// so there is no way to test a handle for failure here — that is a type-system
+/// property, not an omission. The runtime covers it instead: every entry point
+/// validates the handle's magic and liveness and prints to stderr on a bad one
+/// (`mlx_tensor_of`), and `mlx_weights_get` reports a missing key through
+/// `mlx_last_error()`. A caller that wants a hard stop checks that at the point
+/// where it still has an `int64` to compare.
+
+// ── Small numeric helpers ────────────────────────────────────────────────────
+
+/// The dtype codes the mlx_* constructors take. Named so a call site reads as
+/// a dtype rather than a bare 0. Must match IonicDtype in the runtime.
+let NN_F32 = 0;
+
+/// RMSNorm: x * rsqrt(mean(x^2) + eps) * weight.
+///
+/// Implemented through `mlx_rms_norm`, which does exactly this and was verified
+/// against the reference formula (both with and without a weight). A "no weight"
+/// form is not expressible here, so callers always pass the norm weight from
+/// the checkpoint.
+fn nn_rmsnorm(tensor x, tensor w, float64 eps) -> tensor {
+    return mlx_rms_norm(x, w, eps);
+}
+
+/// A linear layer: y = x @ Wᵀ, for x `[T,in]` and W `[out,in]`.
+///
+/// The transpose is explicit and happens here once. `mlx_transpose(W, [1,0])`
+/// is a view; MLX fuses it into the matmul, so this costs no copy.
+fn nn_linear(tensor x, tensor w) -> tensor {
+    return mlx_matmul(x, mlx_transpose(w, [1, 0]));
+}
+
+/// SiLU (a.k.a. swish): x * sigmoid(x) = x / (1 + e^-x).
+///
+/// Composed from primitives on purpose — MLX has no `mlx_silu`, and the three
+/// ops it takes (exp, add, divide) are all scalar-broadcast, which MLX handles.
+/// Verified: silu(-1) = -0.2689, silu(1) = 0.7311.
+fn nn_silu(tensor x) -> tensor {
+    let neg = mlx_negative(x);
+    let e = mlx_exp(neg);
+    let one = mlx_full([1], 1.0, NN_F32);
+    let denom = mlx_add(e, one);
+    return mlx_divide(x, denom);
+}
+
+/// Softmax over the last axis. Thin wrapper so the intent is a name, not a
+/// magic -1. (`mlx_sdpa` already applies it internally; this exists for callers
+/// that score logits themselves.)
+fn nn_softmax(tensor x) -> tensor {
+    return mlx_softmax(x, -1);
+}
+
+// ── Model description ───────────────────────────────────────────────────────
+
+/// Hyper-parameters, matching config.json. Kept as a plain struct rather than a
+/// class: Ionic structs are value types and this one is small.
+struct NnConfig {
+    n_layer: int64,
+    n_head: int64,
+    n_embd: int64,
+    n_ff: int64,
+    vocab: int64,
+    eps: float64,
+    rope_base: float64,
+}
+
+/// One transformer block's weights. Separated from `NnModel` so the layer loop
+/// walks an array of these instead of indexing into a flattened key space.
+struct NnLayer {
+    attn_norm: tensor,
+    attn_q: tensor,
+    attn_k: tensor,
+    attn_v: tensor,
+    attn_o: tensor,
+    mlp_norm: tensor,
+    mlp_gate: tensor,
+    mlp_up: tensor,
+    mlp_down: tensor,
+}
+
+/// A whole model: config + embedding + final norm + the blocks.
+struct NnModel {
+    cfg: NnConfig,
+    wte: tensor,
+    final_norm: tensor,
+    layers: [NnLayer],
+}
+
+/// Per-layer attention state, one per block. This is the KV cache: `k` and `v`
+/// grow by one position each decode step, which is what makes generation O(T)
+/// per token rather than O(T^2).
+struct NnKv {
+    k: tensor,
+    v: tensor,
+}
+
+// ── Loading ──────────────────────────────────────────────────────────────────
+
+/// Build a tensor key from a layer index: "l" + str(i) + "." + name.
+fn nn_layer_key(int64 i, string name) -> string {
+    return str_concat(str_concat(str_concat("l", int64_to_str(i)), "."), name);
+}
+
+/// Fetch a tensor by key.
+///
+/// The weights handle is an `int64`, not a `void *`: Ionic has no pointer type,
+/// and `mlx_load_safetensors` is declared to return `int64` for exactly that
+/// reason. The value is the runtime's opaque handle, carried as an integer.
+/// A missing key yields a null handle, which the runtime then reports against
+/// at the first op that touches it — see the "no error checking" note above.
+fn nn_get(int64 weights, string key) -> tensor {
+    return mlx_weights_get(weights, key);
+}
+
+/// Load a model from an already-opened safetensors handle and a config.
+fn nn_load(int64 weights, NnConfig cfg) -> NnModel {
+    let layers: [NnLayer] = [];
+    mut i = 0;
+    while (i < cfg.n_layer) {
+        layers.push(NnLayer {
+            attn_norm: nn_get(weights, nn_layer_key(i, "attn_norm")),
+            attn_q:    nn_get(weights, nn_layer_key(i, "attn_q")),
+            attn_k:    nn_get(weights, nn_layer_key(i, "attn_k")),
+            attn_v:    nn_get(weights, nn_layer_key(i, "attn_v")),
+            attn_o:    nn_get(weights, nn_layer_key(i, "attn_o")),
+            mlp_norm:  nn_get(weights, nn_layer_key(i, "mlp_norm")),
+            mlp_gate:  nn_get(weights, nn_layer_key(i, "mlp_gate")),
+            mlp_up:    nn_get(weights, nn_layer_key(i, "mlp_up")),
+            mlp_down:  nn_get(weights, nn_layer_key(i, "mlp_down")),
+        });
+        i = i + 1;
+    }
+    return NnModel {
+        cfg: cfg,
+        wte: nn_get(weights, "wte"),
+        final_norm: nn_get(weights, "final_norm"),
+        layers: layers,
+    };
+}
+
+/// One empty KV cache per layer, with zero length along time. The first decode
+/// step appends to these; `concat` on a `[B,H,0,D]` tensor is what the zero
+/// length is for. MLX accepts a 0-length concat dimension.
+fn nn_kv_init(NnConfig cfg) -> [NnKv] {
+    let caches: [NnKv] = [];
+    let d_head = cfg.n_embd / cfg.n_head;
+    mut i = 0;
+    while (i < cfg.n_layer) {
+        caches.push(NnKv {
+            k: mlx_zeros([1, cfg.n_head, 0, d_head], NN_F32),
+            v: mlx_zeros([1, cfg.n_head, 0, d_head], NN_F32),
+        });
+        i = i + 1;
+    }
+    return caches;
+}
+
+// ── Forward pass ─────────────────────────────────────────────────────────────
+
+/// Newton's-method square root on a float64. Ionic has no scalar `sqrt` (the
+/// tensor `mlx_sqrt` takes a handle), and the only consumer is one attention
+/// scale per call, so an iterative loop here is cheaper than round-tripping
+/// through MLX. 32 iterations of the Babylonian recurrence is far past float64
+/// convergence — it is exact to the last bit well before then, and the loop
+/// count is fixed so the value is deterministic.
+fn nn_sqrt(float64 x) -> float64 {
+    if (x <= 0.0) { return 0.0; }
+    mut g = x;
+    mut i = 0;
+    while (i < 32) {
+        g = 0.5 * (g + x / g);
+        i = i + 1;
+    }
+    return g;
+}
+
+/// Scale factor for attention: 1/sqrt(head_dim). `mlx_sdpa` takes the scale as
+/// a float64, so this stays a scalar rather than becoming a tensor.
+fn nn_attn_scale(int64 d_head) -> float64 {
+    return 1.0 / nn_sqrt(int64_to_float64(d_head));
+}
+
+/// Reshape a `[T, d]` sequence into MLX's `[1, H, T, D]` attention layout.
+///
+/// Two steps, not one, and the order matters. A single reshape to
+/// `[1,H,T,D]` would read the flat buffer as head-major (head varying slowest),
+/// scrambling which numbers belong to which head. Reshaping to `[1,T,H,D]`
+/// first keeps time-major order — element (t,h,dd) = x[t, h*D+dd] — and the
+/// transpose to `[0,2,1,3]` then moves the head axis where MLX wants it.
+fn nn_to_heads(tensor x, int64 t, int64 h, int64 d) -> tensor {
+    return mlx_transpose(mlx_reshape(x, [1, t, h, d]), [0, 2, 1, 3]);
+}
+
+/// Inverse of `nn_to_heads`: `[1,H,T,D]` back to a `[T,d]` sequence, so the
+/// attention output can be added to the residual stream. Exact inverse —
+/// the same axes, reversed, so no element is reordered relative to its
+/// original position.
+fn nn_from_heads(tensor x, int64 t, int64 h, int64 d) -> tensor {
+    let bhtd = mlx_transpose(x, [0, 2, 1, 3]);
+    return mlx_reshape(bhtd, [t, h * d]);
+}
+
+/// Run one full forward pass over `tokens`, appending to the per-layer KV
+/// caches, and return logits for every input position: `[T, vocab]`.
+///
+/// `pos_start` is the position of the first token — the length already in the
+/// cache. On prefill it is 0 and the caches are empty; on each decode step it is
+/// the number of tokens generated so far and `tokens` has length 1. RoPE is
+/// given the same offset so the rotated phase continues rather than restarting
+/// at zero, which is the whole reason the cache works.
+fn nn_forward(NnModel m, [NnKv] caches, [int64] tokens, int64 pos_start) -> tensor {
+    let t = len(tokens);
+    let h = m.cfg.n_head;
+    let d = m.cfg.n_embd;
+    let d_head = d / h;
+    let scale = nn_attn_scale(d_head);
+
+    // Embedding lookup, then an explicit copy to float32. The embedding table
+    // is stored in the checkpoint's dtype; the matmuls below assume f32, and a
+    // stray bf16 here would silently promote every downstream op.
+    mut x = mlx_astype(mlx_take(m.wte, tokens, 0), NN_F32);
+
+    mut i = 0;
+    while (i < m.cfg.n_layer) {
+        let ly = m.layers[i];
+
+        // ── Attention ───────────────────────────────────────────────────────
+        let xn = nn_rmsnorm(x, ly.attn_norm, m.cfg.eps);
+        let q = nn_to_heads(nn_linear(xn, ly.attn_q), t, h, d_head);
+        let k = nn_to_heads(nn_linear(xn, ly.attn_k), t, h, d_head);
+        let v = nn_to_heads(nn_linear(xn, ly.attn_v), t, h, d_head);
+
+        // RoPE on q and k only, never v: v is what gets mixed, so rotating it
+        // would rotate the values rather than the addressing. `traditional=1`
+        // is the interleaved layout — see the header note.
+        let qr = mlx_rope(q, d_head, m.cfg.rope_base, 1, pos_start);
+        let kr = mlx_rope(k, d_head, m.cfg.rope_base, 1, pos_start);
+
+        // Append to the cache. Axis 2 is time. Mutating the struct array element
+        // is what makes the cache persist across calls.
+        caches[i].k = mlx_concatenate(caches[i].k, kr, 2);
+        caches[i].v = mlx_concatenate(caches[i].v, v, 2);
+
+        // The causal mask is bottom-right aligned inside `mlx_sdpa`, so a
+        // length-1 query against a full cache attends to every cached position —
+        // exactly the decode behaviour needed, with no separate mask.
+        let attn = mlx_sdpa(qr, caches[i].k, caches[i].v, scale, 1);
+        let ctx = nn_linear(nn_from_heads(attn, t, h, d_head), ly.attn_o);
+        x = mlx_add(x, ctx);
+
+        // ── SwiGLU feed-forward ─────────────────────────────────────────────
+        let hn = nn_rmsnorm(x, ly.mlp_norm, m.cfg.eps);
+        let gate = nn_silu(nn_linear(hn, ly.mlp_gate));
+        let up = nn_linear(hn, ly.mlp_up);
+        x = mlx_add(x, nn_linear(mlx_multiply(gate, up), ly.mlp_down));
+
+        i = i + 1;
+    }
+
+    // Final norm, then the tied LM head: logits = x @ wteᵀ. Weight tying means
+    // there is no separate output matrix to load, and it is why `wte` appears
+    // twice in this function.
+    let xf = nn_rmsnorm(x, m.final_norm, m.cfg.eps);
+    return nn_linear(xf, m.wte);
+}
+
+/// Greedy-argmax over one row of logits. Scanning in Ionic rather than calling
+/// `mlx_argmax` keeps the int32→int64 question out of the picture, and this runs
+/// once per generated token, not per element of a matmul.
+fn nn_argmax_row([float64] v) -> int64 {
+    mut best = 0;
+    mut bestv = v[0];
+    mut i = 1;
+    while (i < len(v)) {
+        if (v[i] > bestv) { best = i; bestv = v[i]; }
+        i = i + 1;
+    }
+    return best;
+}
+
+/// The last `[vocab]` row of a `[T, vocab]` logits tensor, as a float array.
+fn nn_last_logits(tensor logits, int64 t) -> [float64] {
+    let row = mlx_slice(logits, t - 1, t, 0);
+    return mlx_to_array(mlx_reshape(row, [mlx_dim(logits, 1)]));
+}
+
+/// Prefill + greedy decode. Returns the prompt followed by `n_gen` new tokens.
+///
+/// The returned array includes the prompt, because every reference
+/// implementation — and the fixture this is checked against — reports the
+/// sequence that way.
+fn nn_generate(NnModel m, [NnKv] caches, [int64] prompt, int64 n_gen) -> [int64] {
+    let out: [int64] = [];
+    mut i = 0;
+    while (i < len(prompt)) {
+        out.push(prompt[i]);
+        i = i + 1;
+    }
+
+    // Prefill: one pass over the whole prompt. The logits for positions other
+    // than the last are discarded, but computing them in the same pass is what
+    // fills the KV cache for every prompt token at once.
+    let logits = nn_forward(m, caches, prompt, 0);
+    mut last = nn_argmax_row(nn_last_logits(logits, len(prompt)));
+
+    mut step = 0;
+    while (step < n_gen) {
+        out.push(last);
+        let pos = len(prompt) + step;
+        let step_logits = nn_forward(m, caches, [last], pos);
+        last = nn_argmax_row(nn_last_logits(step_logits, 1));
+        step = step + 1;
+    }
+    return out;
+}

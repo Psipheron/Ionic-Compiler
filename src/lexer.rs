@@ -201,6 +201,12 @@ impl Lexer {
         self.src.get(self.pos + 1).copied()
     }
 
+    /// Character `off` places past the cursor, or None. `peek2` is `peek_n(1)`;
+    /// the exponent lookahead needs `peek_n(2)` (`e`, sign, digit).
+    fn peek_n(&self, off: usize) -> Option<char> {
+        self.src.get(self.pos + off).copied()
+    }
+
     fn advance(&mut self) -> Option<char> {
         let c = self.src.get(self.pos).copied();
         if let Some(ch) = c {
@@ -495,6 +501,42 @@ impl Lexer {
                 break;
             }
         }
+
+        // Exponent notation: `1e9`, `1.5e-3`, `2E+7`. Must match
+        // src/lexer/lexer.ionic exactly — examples_check.sh diffs the two
+        // backends' output, so a literal one accepts and the other rejects is a
+        // cross-backend divergence. The rule is `e`/`E`, an optional sign, then
+        // at least one digit; the digit requirement is what keeps a bare `1e`
+        // from being a float with a missing exponent (it lexes as `1` then the
+        // identifier `e`, and the parser reports the unknown name).
+        //
+        // Look ahead before committing so a lone `e` is not consumed.
+        if matches!(self.peek(), Some('e') | Some('E')) {
+            let after_e = self.peek_n(1);
+            let digit_at = match after_e {
+                Some('+') | Some('-') => self.peek_n(2),
+                other => other,
+            };
+            if digit_at.map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                is_float = true;
+                s.push('e');              // normalise E to e; f64::parse takes both
+                self.advance();          // consume e / E
+                if matches!(self.peek(), Some('+') | Some('-')) {
+                    if let Some(c) = self.advance() {
+                        s.push(c);
+                    }
+                }
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() {
+                        s.push(c);
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
         if is_float {
             let f: f64 = s.parse().map_err(|e| format!("Invalid float '{}': {}", s, e))?;
             Ok(self.spanned(Token::FloatLit(f), line, col))
