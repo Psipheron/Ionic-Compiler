@@ -2594,7 +2594,7 @@ fn register_builtins() -> int64 {
     // shortcut that works on 4 experts is O(experts) dense compute at 128.
     //
     // Signatures:
-    //   quantize(w, group_size, bits, mode)            -> [int64] handles
+    //   quantize(w, group_size, bits, mode)            -> [tensor] handles
     //   dequantize(w, scales, biases, gs, bits, mode, dtype) -> tensor
     //   quantized_matmul(x, w, scales, biases, transpose, gs, bits, mode)
     //   gather_mm(x, w, lhs_indices, rhs_indices, sorted)
@@ -2603,7 +2603,16 @@ fn register_builtins() -> int64 {
     // `group_size` and `bits` cross as plain int64; 0 means "let MLX choose".
     // `mode` is "affine" (scales + biases) or "mxfp4". `biases` may be a null
     // tensor handle (0) for formats without them.
-    register_builtin("mlx_quantize", 4, TY_ARRAY, elem_sv(TY_INT64));
+    // The element type is `tensor@cpu`, not `int64`. The handles are int64 at
+    // the ABI, but every consumer (`mlx_dequantize`, `mlx_quantized_matmul`,
+    // `mlx_gather_qmm`) declares its parameters `tensor@cpu`, so declaring
+    // `int64` here made the natural chain
+    //     let t = mlx_quantize(w, ...);  mlx_dequantize(t[0], t[1], t[2], ...)
+    // fail to typecheck: `t[0]` read as int64 against a parameter wanting a
+    // tensor. It compiled only with an explicit `let t: [tensor] = ...`, which
+    // the signature gave no reason to write. Declaring what the elements
+    // actually are makes the call work as written.
+    register_builtin("mlx_quantize", 4, TY_ARRAY, elem_sv(TY_TENSOR_CPU));
     bparam(1, TY_TENSOR_CPU); bparam(2, TY_INT64);
     bparam(3, TY_INT64); bparam(4, TY_STR);
     register_builtin("mlx_dequantize", 7, TY_TENSOR_CPU, "");
