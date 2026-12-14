@@ -201,14 +201,14 @@ one pass), and colorized when stdout is a terminal. A typical error in a
 TTY:
 
 ```
-    at /Users/henry/Developer/Ionic/examples/foo.ionic:5:12
+    at /Users/...../Developer/Ionic/examples/foo.ionic:5:12
 [error] 5:12: unknown variable 'x': not declared in this scope
     in fn compute(int64 n) -> int64 {
         return x + 1;
                ^
     help: did you mean 'xs' (similar variable)?
 1 error(s) found.
-    hint: re-run `/Users/henry/Developer/Ionic/examples/foo.ionic` in your editor (hx) -- click path:line:col above to jump.
+    hint: re-run `/Users/...../Developer/Ionic/examples/foo.ionic` in your editor (hx) -- click path:line:col above to jump.
 ```
 
 In a plain terminal / CI log (`NO_COLOR=1`, pipe, `TERM=dumb`, …) the escape
@@ -442,7 +442,7 @@ paths it tried:
 ```
 ionic: cannot resolve import 'nosuch.module'
   tried: ./.ionic/packages/nosuch/module.ionic
-  tried: /Users/henry/.ionic/packages/nosuch/module.ionic
+  tried: /Users/...../.ionic/packages/nosuch/module.ionic
 ```
 
 Available std modules: `std.math` (constants + float helpers), `std.str`
