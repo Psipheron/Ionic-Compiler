@@ -728,9 +728,9 @@ fn local_reset() -> int64 {
     arr_reset(local_poison_arr);
     arr_reset(arr_slots);
     arr_count = 0;
-    // (Step 2: g_asg_uses_hashes reset disabled temporarily to bisect crash)
     arr_reset(g_asg_hashes);
     g_asg_count = 0;
+    // (Step 2: g_asg_uses_hashes reset disabled temporarily to bisect crash)
     // Bisect step 7: also disable reset in local_reset
     // arr_reset(g_asg_uses_hashes);
     // g_asg_uses_count = 0;
@@ -1364,9 +1364,15 @@ fn ncg_is_assigned_name(string name) -> int64 {
 // }
 
 // // Walk a call's argument cons-list and record every ND_IDENT name.
-// fn ncg_uses_collect_arglist(int64 args) -> int64 {
-//     return 0;
-// }
+
+// // fn ncg_uses_collect_arglist(int64 args) -> int64 {
+// //     mut a = args;
+// //     while (a != 0) {
+// //         ncg_uses_collect_one(nd_i2[a]);
+// //         a = nd_i3[a];
+// //     }
+// //     return 0;
+// // }
 
 // // Record one expression node: if it's an ND_IDENT that names a local, hash
 // // and dedup against g_asg_uses_hashes. Anything else (literal, call, etc.)
@@ -4280,7 +4286,12 @@ fn ncg_fn_node(int64 fn_node) -> int64 {
     // passed as an argument to *any* call inside this body must not get the
     // re-entry release, because the callee may have taken a reference. Same
     // fill order constraint as the assigns table.
-    // ncg_collect_uses(body_list);  // bisect: disabled
+    //
+    // §10 is dormant today. The pre-scan call below stays commented out and
+    // the gate on the string re-entry release above the §10 design note has
+    // `&& 1 == 0`, so the gate is closed even when this pre-scan is wired in.
+    // Re-enabling §10 means uncommenting this call AND removing the `1 == 0`
+    // from the gate together — both are parts of the same fix.
 
     // The nine argument-temporary slots, reserved on the same pre-scan principle
     // as the return slot: `ncg_needs_call_tmp` over-approximates, so a body that
