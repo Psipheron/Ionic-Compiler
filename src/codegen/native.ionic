@@ -794,11 +794,12 @@ fn local_set_arr_stype(int64 slot, string stype) -> int64 {
 fn local_get_arr_stype(string name) -> string {
     let h = str_hash(name);
     mut i = 0;
+    mut last = "";
     while (i < local_count) {
-        if (local_names[i] == h) { return local_arr_stype[i]; }
+        if (local_names[i] == h) { last = local_arr_stype[i]; }
         i = i + 1;
     }
-    return "";
+    return last;
 }
 
 // Struct name of an array *literal*'s elements, or "" — taken from the first
@@ -867,11 +868,12 @@ fn local_set_tensor(int64 slot, int64 is_tensor) -> int64 {
 fn local_get_tensor(string name) -> int64 {
     let h = str_hash(name);
     mut i = 0;
+    mut last = 0;
     while (i < local_count) {
-        if (local_names[i] == h) { return local_is_tensor[i]; }
+        if (local_names[i] == h) { last = local_is_tensor[i]; }
         i = i + 1;
     }
-    return 0;
+    return last;
 }
 
 fn local_set_str(int64 slot, int64 is_str) -> int64 {
@@ -888,11 +890,12 @@ fn local_set_elem(int64 slot, int64 code) -> int64 {
 fn local_get_elem(string name) -> int64 {
     let h = str_hash(name);
     mut i = 0;
+    mut last = 0;
     while (i < local_count) {
-        if (local_names[i] == h) { return local_elem[i]; }
+        if (local_names[i] == h) { last = local_elem[i]; }
         i = i + 1;
     }
-    return 0;
+    return last;
 }
 
 fn local_set_float(int64 slot, int64 is_flt) -> int64 {
@@ -903,11 +906,12 @@ fn local_set_float(int64 slot, int64 is_flt) -> int64 {
 fn local_get_str(string name) -> int64 {
     let h = str_hash(name);
     mut i = 0;
+    mut last = 0;
     while (i < local_count) {
-        if (local_names[i] == h) { return local_is_str[i]; }
+        if (local_names[i] == h) { last = local_is_str[i]; }
         i = i + 1;
     }
-    return 0;
+    return last;
 }
 
 fn local_set_stype(int64 slot, string stype) -> int64 {
@@ -918,21 +922,23 @@ fn local_set_stype(int64 slot, string stype) -> int64 {
 fn local_get_stype(string name) -> string {
     let h = str_hash(name);
     mut i = 0;
+    mut last = "";
     while (i < local_count) {
-        if (local_names[i] == h) { return local_stypes[i]; }
+        if (local_names[i] == h) { last = local_stypes[i]; }
         i = i + 1;
     }
-    return "";
+    return last;
 }
 
 fn local_is_float_slot(string name) -> int64 {
     let h = str_hash(name);
     mut i = 0;
+    mut last = 0;
     while (i < local_count) {
-        if (local_names[i] == h) { return local_is_float[i]; }
+        if (local_names[i] == h) { last = local_is_float[i]; }
         i = i + 1;
     }
-    return 0;
+    return last;
 }
 
 // ── String reference counting: emission (memory-model §8 step 4, stage 2) ────
@@ -3494,13 +3500,28 @@ fn ncg_stmt(int64 node) -> int64 {
         //     tried: //imports.ionic
         // — the entry path truncated by six characters, i.e. a corrupted local.
         //
-        // So the array pass's argument (poison is permanent, so every value the
+        // Root cause: `local_own_str[slot] == 0` is a *compile-time* check
+        // that protects the compile-time bookkeeping, but the released code
+        // runs on every iteration. After iter 1, `seg`'s block is aliased by
+        // `out` via `out = seg`, so iter 2's release frees a value `out` is
+        // still reading. The compile-time gate cannot see that aliasing
+        // because the alias is established *inside the loop body* by a
+        // later statement on a different slot.
+        //
+        // The array pass's argument (poison is permanent, so every value the
         // slot can hold is either 0 or one this pass minted) does not transfer.
         // The difference worth chasing is that an array's claim is raised on the
         // *store* while a string's is raised on the *initialiser*, and the
         // release here runs before the store. Until that is worked out, leaking
         // is the safe direction: one block per iteration is bounded, whereas a
         // wrong release is a use-after-free. See docs/memory-model.md §9.
+        //
+        // (Confirmed by enabling the branch and tracing the runtime: on iter 2,
+        // `seg`'s release dropped the count on a block `out` was reading, the
+        // next `str_concat(out, str_concat("/", seg))` read freed memory, and
+        // `imp_norm` returned `//imports.ionic` instead of `src/imports.ionic`.
+        // The gate worked exactly as designed at compile time and was wrong at
+        // run time — the released code path runs unconditionally.)
         if (owns_str == 1 && local_poison[slot] == 0
             && ncg_loop_depth > 0
             && ncg_is_assigned_name(name) == 0
