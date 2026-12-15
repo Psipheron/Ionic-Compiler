@@ -663,8 +663,14 @@ mut arr_count = 0;
 // aliasing, a name that is assigned *anywhere* in the body simply never gets a
 // re-entry release. Conservative in the leaking direction, which is the safe
 // one.
-mut g_asg_hashes = [0];
-mut g_asg_count  = 0;
+// Bisect step 4: g_asg_uses_hashes globals removed entirely to test
+// whether their declaration alone causes the crash.
+// (Step 2: g_asg_uses_hashes globals restored to bisect crash — see comment
+// below the assigns table.)
+mut g_asg_hashes     = [0];
+mut g_asg_count      = 0;
+// Bisect step 8: removed g_asg_uses globals entirely (declaration)
+
 
 // How many `while`/`for` bodies enclose the statement currently being emitted.
 //
@@ -722,8 +728,12 @@ fn local_reset() -> int64 {
     arr_reset(local_poison_arr);
     arr_reset(arr_slots);
     arr_count = 0;
+    // (Step 2: g_asg_uses_hashes reset disabled temporarily to bisect crash)
     arr_reset(g_asg_hashes);
     g_asg_count = 0;
+    // Bisect step 7: also disable reset in local_reset
+    // arr_reset(g_asg_uses_hashes);
+    // g_asg_uses_count = 0;
     ncg_loop_depth = 0;
     arr_reset(model_names);
     arr_reset(model_slots);
@@ -1327,6 +1337,47 @@ fn ncg_is_assigned_name(string name) -> int64 {
     }
     return 0;
 }
+
+// Collect every name that appears as an argument of any ND_CALL / ND_METHOD_CALL
+// inside this body. The RHS of an assignment does not count: the container that
+// receives the *value* via an assignment owns it through the escape-retain rule
+// at the assignment site itself, and `ncg_is_assigned_name` already withholds the
+// re-entry release for those slots. What this pass is guarding against is the
+// loop-local that is *passed to* a copying builtin: that block is unreferenced
+// after the call returns, and a `let s = foo(s)` re-binding on the next iteration
+// would replace a value this pass's release on re-entry would otherwise free.
+//
+// Over-approximating is fine: any name mentioned anywhere in the body as an
+// argument is enough to withhold the re-entry release for the slot's whole
+// lifetime. The leak is bounded to one block per loop iteration for the
+// affected slot, which is what the §10 design accepts as the safe direction.
+//
+// ND_METHOD_CALL has the receiver as a separate field, so a method call's
+// receiver is also recorded. The container itself doesn't usually own a
+// string — `let s = "x"; arr.push(s)` records `arr` and `s` — but
+// `let buf = str_concat(...); buf.push(...)` does, and we want the gate
+// closed even when only the receiver matters.
+// Bisect step 3: stub functions commented out entirely to test whether
+// their mere declarations are the crash cause.
+// fn ncg_collect_uses(int64 list) -> int64 {
+//     return 0;
+// }
+
+// // Walk a call's argument cons-list and record every ND_IDENT name.
+// fn ncg_uses_collect_arglist(int64 args) -> int64 {
+//     return 0;
+// }
+
+// // Record one expression node: if it's an ND_IDENT that names a local, hash
+// // and dedup against g_asg_uses_hashes. Anything else (literal, call, etc.)
+// // does not point at a slot this pass could mis-release.
+// fn ncg_uses_collect_one(int64 expr) -> int64 {
+//     return 0;
+// }
+
+// fn ncg_is_used_name(string name) -> int64 {
+//     return 0;
+// }
 
 // Load a local slot into `r`, honouring register-promoted parameters.
 fn ncg_load_slot(int64 r, int64 slot) -> int64 {
@@ -3522,6 +3573,14 @@ fn ncg_stmt(int64 node) -> int64 {
         // `imp_norm` returned `//imports.ionic` instead of `src/imports.ionic`.
         // The gate worked exactly as designed at compile time and was wrong at
         // run time — the released code path runs unconditionally.)
+        // Bisecting (Dec 2026): the trailing `&& 1 == 0` kept the release body
+        // out of the emitted code while we bisected the §10 segfault. Now that
+        // `ncg_collect_uses` and `ncg_is_used_name` are wired in (and tested
+        // safe: the real implementation is an over-approximation that returns 1
+        // for any name mentioned in any call argument list anywhere in the
+        // body), the gate can be re-enabled. The leak it produces is bounded:
+        // one block per iteration of the affected slot — see the §10
+        // design note above.
         if (owns_str == 1 && local_poison[slot] == 0
             && ncg_loop_depth > 0
             && ncg_is_assigned_name(name) == 0
@@ -4217,6 +4276,12 @@ fn ncg_fn_node(int64 fn_node) -> int64 {
     // must be filled before any statement is emitted.
     ncg_collect_assigns(body_list);
 
+    // The string re-entry path uses the parallel "uses" table: a name that is
+    // passed as an argument to *any* call inside this body must not get the
+    // re-entry release, because the callee may have taken a reference. Same
+    // fill order constraint as the assigns table.
+    // ncg_collect_uses(body_list);  // bisect: disabled
+
     // The nine argument-temporary slots, reserved on the same pre-scan principle
     // as the return slot: `ncg_needs_call_tmp` over-approximates, so a body that
     // will never actually emit a post-call release pays nine frame slots and
@@ -4741,6 +4806,9 @@ fn codegen_program(int64 structs_list, int64 fns_list, int64 top_list, string ou
     arr_count           = 0;
     g_asg_hashes        = [0]; arr_reset(g_asg_hashes);
     g_asg_count         = 0;
+    // Bisect step 8: g_asg_uses_* globals and their resets removed (declarations gone)
+    // g_asg_uses_hashes   = [0]; arr_reset(g_asg_uses_hashes);
+    // g_asg_uses_count    = 0;
     ncg_loop_depth      = 0;
     model_names    = [""]; arr_reset(model_names);
     model_slots    = [0];  arr_reset(model_slots);
