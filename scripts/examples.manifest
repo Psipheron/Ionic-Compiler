@@ -87,6 +87,14 @@ examples/packed_parity.ionic	ok	0	ok	skip
 # resolve a `../lib/` path import. The numbers are checked by
 # scripts/qwen_shape_check.sh, which runs where mlx-c exists.
 examples/qwen_shape.ionic	ok	0	ok	skip
+# Loads a real Qwen2.5-0.5B-Instruct config.json through `load_config` and runs
+# one prefill step. Like qwen_shape this gates the *runner*, but with a real
+# JSON-driven config (no hand-written NnConfig) so the JSON reader is also
+# covered. Skipped on the Rust bootstrap for the same reason as qwen_shape:
+# lib/nn.ionic is not a std.* module. The first-token probability + decoded
+# text are checked by scripts/qwen_load_check.sh where the model + transformers
+# are available; without them the example prints "SKIP: …" and exits 0.
+examples/qwen_load.ionic	ok	0	ok	skip
 examples/rss_churn.ionic	ok	0	ok	ok
 examples/rss_churn_let.ionic	ok	0	ok	ok
 examples/showcase.ionic	ok	0	ok	ok

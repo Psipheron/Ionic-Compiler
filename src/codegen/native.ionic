@@ -2806,17 +2806,28 @@ fn ncg_expr(int64 node) -> int64 {
         if (st_idx != 0) { nfields = st_sizes[st_idx]; }
         let byte_sz = nfields * 8;
 
-        // Spill live scratch regs before malloc call
+        // Spill live scratch regs before calloc call
         let slive = scratch_depth;
         mut ssi = 0;
         while (ssi < slive) {
             a64_store_fp(REG_X9 + ssi, (spill_base + 2 +ssi) * 8);
             ssi = ssi + 1;
         }
-        // malloc(byte_sz) — allocate struct on heap
-        let mal_sym = sym_undef("malloc");
-        a64_load_imm(REG_X0, byte_sz);
-        a64_bl_sym(mal_sym);
+        // calloc(nfields, 8) — zero every field up front, so a literal that
+        // omits a field still gets the documented default (0 / 0.0) instead of
+        // whatever `malloc` left in that slot. Before this change, adding a
+        // field to `NnConfig` would silently corrupt every existing `NnConfig
+        // { ... }` literal: the new field was uninitialised, the rest of the
+        // fields kept their declared values, and the result was a config full
+        // of zeros except where the caller set them.
+        //
+        // Same discipline as `ncg_fn_node`'s body-local zero-fill: a claim is
+        // compile-time state, and the runtime can't tell "omitted" from "0",
+        // so zero is the only honest default.
+        let cal_sym = sym_undef("calloc");
+        a64_load_imm(REG_X0, nfields);
+        a64_load_imm(REG_X1, 8);
+        a64_bl_sym(cal_sym);
         ssi = 0;
         while (ssi < slive) {
             a64_load_fp(REG_X9 + ssi, (spill_base + 2 +ssi) * 8);
@@ -2825,12 +2836,24 @@ fn ncg_expr(int64 node) -> int64 {
         let ptr_r = scratch_push();
         a64_mov(ptr_r, REG_X0);
 
-        // For each field: evaluate value and STR to [ptr + field_idx * 8]
+        // For each field: evaluate value and STR to [ptr + field_offset * 8].
+        //
+        // The offset comes from `st_field_offset`, NOT from a sequential
+        // counter. The two happen to agree when the literal lists fields in
+        // declaration order — which every existing literal does — but a
+        // caller is free to write them in any order, and a sequential counter
+        // would silently mis-store them. Made a single line wrong only once,
+        // tracking it down required reading every struct literal in the tree.
         mut flist = nd_i2[node];
-        mut fidx2 = 0;
         while (flist != 0) {
             let fnode   = nd_i2[flist];
+            let fname   = nd_sv[fnode];
             let fval_nd = nd_i2[fnode];
+            mut fidx2   = 0;
+            if (st_idx != 0) {
+                let off = st_field_offset(st_idx, fname);
+                if (off >= 0) { fidx2 = off; }
+            }
             // The field keeps the pointer from now on, so the field's value has
             // a name of its own — and the count has to cover that name. A local
             // that fed it keeps its own claim and releases it at scope exit;
@@ -2846,7 +2869,6 @@ fn ncg_expr(int64 node) -> int64 {
             a64_str(val_r, cur_ptr_r, fidx2);
             scratch_pop();
             flist  = nd_i3[flist];
-            fidx2  = fidx2 + 1;
         }
         return ptr_r;
     }
@@ -3124,6 +3146,15 @@ fn ncg_call(int64 node) -> int64 {
     if (str_eq(callee, "http_req_done"))     { real_callee = "ionic_http_req_done"; }
     if (str_eq(callee, "http_respond"))      { real_callee = "ionic_http_respond"; }
     if (str_eq(callee, "http_close"))        { real_callee = "ionic_http_close"; }
+    // JSON reader. The handle is an int64 carrying JVal *; the accessors cast
+    // it back and read fields. A return of 0 is failure (file unreadable or
+    // not parseable), and an accessor on a 0 handle is a no-op returning the
+    // default.
+    if (str_eq(callee, "json_load"))         { real_callee = "ionic_json_load"; }
+    if (str_eq(callee, "json_free"))         { real_callee = "ionic_json_free"; }
+    if (str_eq(callee, "json_get"))          { real_callee = "ionic_json_get"; }
+    if (str_eq(callee, "json_int"))          { real_callee = "ionic_json_int"; }
+    if (str_eq(callee, "json_str"))          { real_callee = "ionic_json_str"; }
     // Terminal / alternate-screen TUI primitives
     if (str_eq(callee, "term_enter"))        { real_callee = "ionic_term_enter"; }
     if (str_eq(callee, "term_exit"))         { real_callee = "ionic_term_exit"; }

@@ -2365,6 +2365,26 @@ fn register_builtins() -> int64 {
     register_builtin("http_respond",     4, TY_INT64,   "");
     bparam(1, TY_INT64); bparam(2, TY_INT64); bparam(3, TY_STR); bparam(4, TY_STR);
     register_builtin("http_close",       1, TY_INT64,   ""); bparam(1, TY_INT64);
+    // JSON reader — reads any JSON object into a tree, then accesses typed
+    // fields. Today this exists so a program can load its own config.json
+    // (load_config in lib/nn.ionic is the first user); the same surface is
+    // what makes a future JSONL corpus loader or a tool that walks a
+    // tokenizer.json readable.
+    //
+    // The handle is an opaque int64. `json_load` returns 0 on failure
+    // (file unreadable or not parseable), which makes the failure path a
+    // one-line check at the call site. `json_free` releases the tree.
+    register_builtin("json_load",        1, TY_INT64,   ""); bparam(1, TY_STR);
+    register_builtin("json_free",        1, TY_INT64,   ""); bparam(1, TY_INT64);
+    // Look up a child by key. Returns another opaque handle (or 0 if
+    // absent), which the typed accessors take. Exposed separately because
+    // some files are JSON-of-JSONs and a caller wants to descend.
+    register_builtin("json_get",         2, TY_INT64,   "");
+    bparam(1, TY_INT64); bparam(2, TY_STR);
+    register_builtin("json_int",         3, TY_INT64,   "");
+    bparam(1, TY_INT64); bparam(2, TY_STR); bparam(3, TY_INT64);
+    register_builtin("json_str",         3, TY_STR,     "");
+    bparam(1, TY_INT64); bparam(2, TY_STR); bparam(3, TY_STR);
     // Terminal / alternate-screen TUI primitives
     register_builtin("term_enter",        0, TY_INT64,   "");
     register_builtin("term_exit",         0, TY_INT64,   "");

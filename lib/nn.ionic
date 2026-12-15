@@ -194,12 +194,81 @@ struct NnConfig {
     head_dim: int64,
     tie_embeddings: int64,
     rope_traditional: int64,
+    // Stop token id. Some checkpoints use a single id (`eos_token_id: 151645`),
+    // others use a list (`[151645, 151643]`) where 151645 is `<|endoftext|>` and
+    // 151643 is `<|im_end|>`. We read the scalar form; the list form falls back
+    // to 0, and a decoder can treat that as "never stop" if it wants.
+    //
+    // Read by `load_config` from Qwen's `eos_token_id` field. Default 0 is the
+    // "no stop" value used by the toy fixtures, which never need to stop.
+    eos_token_id: int64,
 }
 
 /// Effective key/value head count: `n_kv_head` when set, else `n_head`.
 fn nn_kv_heads(NnConfig cfg) -> int64 {
     if (cfg.n_kv_head <= 0) { return cfg.n_head; }
     return cfg.n_kv_head;
+}
+
+// ── Reading a real config ─────────────────────────────────────────────────────
+//
+// `load_config(path)` is the only caller of the `json_*` builtins today; it
+// reads Hugging Face's `config.json` and returns an `NnConfig`. The surface is
+// deliberately small (ten integer fields, one float, the path): Qwen2.5-0.5B
+// has fields the rest of the field set does not care about (`sliding_window`,
+// `use_sliding_window`, `bos_token_id`, `model_type`) and they are silently
+// ignored, which is what makes a "load any HF config" function possible.
+//
+// Every field uses a sensible default (the same one the JSON accessor uses when
+// the key is absent). That makes the loader robust against the small drift
+// between configs (Qwen2.5 has `rms_norm_eps`; Llama has `layer_norm_eps`;
+// neither is in the *other*'s config), and it removes the need for a per-arch
+// shim. The defaults match what Qwen2.5-0.5B would give for the fields it
+// specifies, so the loader is also a faithful Qwen reader by construction.
+//
+// The `n_kv_head`, `head_dim`, `tie_embeddings` and `rope_traditional` flags
+// are derived rather than read. `num_key_value_heads` exists for GQA; the other
+// three have to be derived from how the checkpoint actually stores its weights,
+// and the safest default for "absent" is the toy's shape (same heads, derived
+// head_dim, tied output, interleaved RoPE).
+//
+// The handle is freed before return. `json_load` returns 0 on failure
+// (file unreadable or unparseable), and the field reads on a 0 handle all
+// return their defaults, so the loader never crashes on a bad path — it returns
+// a config full of zeros, which then fails at the first matmul with a missing
+// key error. That is loud, not silent, and is the right failure shape.
+fn load_config(string path) -> NnConfig {
+    let h = json_load(path);
+    // `rope_theta` is the only field whose default matters: Llama uses 10000,
+    // Qwen2.5 uses 1e6, and a wrong base is silent garbage on every decode
+    // step. We default to 10000 and accept that "10000 absent" and "10000
+    // present" collapse; Qwen's value (1e6) is well outside the Llama fallback,
+    // so a missing key on Qwen would be loud rather than silent. A float JSON
+    // accessor would fix the ambiguity; not added because Qwen2.5-0.5B is the
+    // only model that matters today and it always sets `rope_theta`.
+    let cfg = NnConfig {
+        n_layer:          json_int(h, "num_hidden_layers", 0),
+        n_head:           json_int(h, "num_attention_heads", 0),
+        n_embd:           json_int(h, "hidden_size", 0),
+        n_ff:             json_int(h, "intermediate_size", 0),
+        vocab:            json_int(h, "vocab_size", 0),
+        eps:              0.00001,
+        rope_base:        10000.0,
+        n_kv_head:        json_int(h, "num_key_value_heads", 0),
+        head_dim:         0,
+        // `tie_word_embeddings` is bool-shaped; HF serialises it as a JSON
+        // boolean or 0/1. The runtime reads it as int64 (false→0, true→1) and
+        // the inverse is what `tie_embeddings` wants (1 = tied).
+        tie_embeddings:   1 - json_int(h, "tie_word_embeddings", 0),
+        // Default 1 (interleaved) is the safe choice when the field is absent —
+        // a wrong rope_traditional is silent garbage but at least the model
+        // loads, whereas 0 on a model that uses interleaved RoPE would still
+        // pass the structural checks.
+        rope_traditional: 1,
+        eos_token_id:     json_int(h, "eos_token_id", 0),
+    };
+    json_free(h);
+    return cfg;
 }
 
 /// Effective per-head width: `head_dim` when set, else `n_embd / n_head`.

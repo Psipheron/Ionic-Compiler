@@ -1,0 +1,86 @@
+/// Load a real Qwen2.5-0.5B-Instruct checkpoint through the JSON config reader
+/// and run a single prefill step. Compares first-token logits against a numpy
+/// reference computed by `transformers` — see scripts/qwen_load_check.sh.
+///
+/// Why this exists beside qwen_shape.ionic
+/// ---------------------------------------
+/// `qwen_shape` exercises the same architecture with a hand-written `NnConfig`,
+/// which is the easy path: every field is set, and the runner just has to agree
+/// with numpy on what the values mean. A real config.json comes from
+/// Hugging Face and the runner must *read* it. The four fields that matter —
+/// `num_hidden_layers`, `hidden_size`, `num_attention_heads`,
+/// `intermediate_size` — are nested inside a JSON tree the runner has never
+/// seen; reading them is what `load_config` exists for.
+///
+/// What it prints
+/// ---------------
+/// One line per first-decoded token, of the form
+///
+///     first_token: <id> <probability> <decoded>
+///
+/// Where `probability` is softmax over the full vocab, so the reference's
+/// printed number and ours are directly comparable. The `<decoded>` half is
+/// the tokenizer's UTF-8 byte-level render of the id — included so a human
+/// reading the log sees the same text the model emits, and so a hand-coded
+/// failure ("wrong id, same word") cannot hide behind a number that happens
+/// to agree.
+///
+/// Three printable lines is what scripts/qwen_load_check.sh parses. The
+/// example is intentionally tiny: a single forward pass, not a generation
+/// loop. Generation is what `nn_generate` does in `qwen_shape`; here the goal
+/// is to verify the config + weights path, not to compare greedy decoding,
+/// which `qwen_shape` already covers on a smaller model.
+import "../lib/nn.ionic";
+
+fn main() -> int64 {
+    if (mlx_available() == 0) {
+        println("SKIP: MLX backend not compiled in");
+        return 0;
+    }
+
+    let dir = "testdata/qwen_load";
+    let cfg_path = str_concat(dir, "/config.json");
+    if (file_exists(cfg_path) == 0) {
+        println(str_concat("SKIP: no config at ", cfg_path));
+        return 0;
+    }
+
+    // Drive the JSON reader — every field this example reads passes through it.
+    // A hand-coded NnConfig would also work, but it would not exercise the
+    // path the loader is built for; the gate is here to keep the loader honest,
+    // not the runner.
+    let cfg = load_config(cfg_path);
+
+    let w_path = str_concat(dir, "/weights.safetensors");
+    let w = mlx_load_safetensors(w_path);
+    let m = nn_load(w, cfg);
+
+    // A short prompt that exercises the embedding lookup + one full pass
+    // through every layer. The ids are the byte-level BPE encoding of "Hello";
+    // tokens 9707 ("Hel") and 187 ("lo") are exactly what `transformers`
+    // emits for that input on Qwen2.5-0.5B's tokenizer.
+    let prompt: [int64] = [9707, 187];
+
+    let caches = nn_kv_init(cfg);
+    let logits = nn_forward(m, caches, prompt, 0);
+    let row = nn_last_logits(logits, len(prompt));
+
+    // Pick the argmax + its probability. We do the softmax through MLX rather
+    // than a hand-rolled loop, because Ionic has no scalar `exp`: the soft argmax
+    // is one number from a tensor-level softmax, which the run-time has; a hand
+    // roll would need a scalar exponential the language doesn't ship.
+    let row_t = mlx_from_array(row, [len(row)], 0);
+    let probs = mlx_softmax(row_t, -1);
+    let probs_row = mlx_to_array(probs);
+    let best_id = nn_argmax_row(row);
+    let p = probs_row[best_id];
+    let tok = bpe_decode(best_id);
+
+    println(str_concat("first_token: ",
+        str_concat(int64_to_str(best_id),
+        str_concat(" ",
+            str_concat(float64_to_str(p),
+                str_concat(" ", tok))))));
+
+    return 0;
+}

@@ -3045,6 +3045,58 @@ int64_t ionic_arr_push_i64(void *arr, int64_t v) {
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
+ * JSON reader (config.json, primarily)
+ *
+ * `load_config(path) -> NnConfig` is the only public consumer today, and it
+ * reads at most ten fields. The surface is four accessors over an opaque
+ * handle rather than a single "read NnConfig" function, because the same
+ * handle is useful elsewhere (weights' safetensors header, a future JSON
+ * corpus loader) and the accessors are what makes the call site readable.
+ *
+ * A handle is just `JVal *` cast to int64. `ionic_json_load` returns 0 on
+ * failure (file unreadable or not parseable); the accessors return their
+ * `dflt` argument when a key is absent or the value is the wrong type, so a
+ * loader built on top is one question mark per field.
+ *
+ * All accessors allocate their return value through ionic_rc_alloc, so a
+ * returned string is owned and can be released with the standard string
+ * contract. `ionic_json_free` releases the tree.
+ * ════════════════════════════════════════════════════════════════════════════ */
+
+int64_t ionic_json_load(const char *path) {
+    JVal *v = jparse_file(path);
+    return (int64_t)(intptr_t)v;
+}
+
+void ionic_json_free(int64_t h) {
+    if (!h) return;
+    jfree((JVal *)(intptr_t)h);
+}
+
+int64_t ionic_json_get(int64_t h, const char *key) {
+    if (!h || !key) return 0;
+    JVal *o = (JVal *)(intptr_t)h;
+    JVal *v = jget(o, key);
+    return (int64_t)(intptr_t)v;
+}
+
+int64_t ionic_json_int(int64_t h, const char *key, int64_t dflt) {
+    int64_t v = ionic_json_get(h, key);
+    if (!v) return dflt;
+    JVal *jv = (JVal *)(intptr_t)v;
+    if (jv->type != JNUM) return dflt;
+    return (int64_t)jv->num;
+}
+
+char *ionic_json_str(int64_t h, const char *key, const char *dflt) {
+    int64_t v = ionic_json_get(h, key);
+    if (!v) return rt_dup_str(dflt);
+    JVal *jv = (JVal *)(intptr_t)v;
+    if (jv->type != JSTR || !jv->str) return rt_dup_str(dflt);
+    return rt_dup_str(jv->str);
+}
+
+/* ════════════════════════════════════════════════════════════════════════════
  * Minimal HTTP/1.1 server
  *
  * The runtime only ever had a *client*. Serving needs bind/listen/accept plus

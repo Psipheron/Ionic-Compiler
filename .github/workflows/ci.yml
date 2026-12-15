@@ -261,6 +261,24 @@ jobs:
       - name: Qwen-shaped model — GQA, explicit head_dim, untied head, half-split RoPE
         run: ./scripts/qwen_shape_check.sh
 
+      # ── Real Qwen checkpoint, end to end ──────────────────────────────────────
+      # The previous step proves the *runner* on a hand-built config. This one
+      # proves the *config reader*: a real `config.json` from Hugging Face,
+      # round-tripped through `load_config`, must produce the same first-token
+      # argmax + probability as `transformers`. Loading the wrong
+      # `num_hidden_layers` from a JSON field name would silently corrupt every
+      # logit, so the gate covers what `qwen_shape` cannot: an actual JSON
+      # parser working on a real model's bytes.
+      #
+      # This step is heavyweight by design: ≈1 GB download + transformers +
+      # torch + numpy + safetensors. Every prerequisite is skipped cleanly
+      # when missing, so an air-gapped box never turns into a red build.
+      - name: Qwen2.5-0.5B end to end — JSON config + forward agree with transformers
+        run: |
+          python3 -m pip install --quiet 'transformers[torch]' safetensors numpy || \
+            echo "transformers/torch unavailable; this gate will skip"
+          ./scripts/qwen_load_check.sh
+
       # ── Mixture of experts ────────────────────────────────────────────────
       # The step above proves the *dense* architecture is right. This one covers
       # the sparse FFN, which none of the other gates touch: a router scores every

@@ -595,6 +595,40 @@ The ids match what Hugging Face's `tokenizers` produces for the same input;
 `scripts/tokenizer_check.sh` asserts that against a 290-string corpus for a
 real Qwen vocabulary.
 
+### JSON reader
+
+| Function | Description |
+|----------|-------------|
+| `json_load(string path) -> int64` | Parse a JSON file into a tree; returns an opaque handle (0 on failure) |
+| `json_free(int64 h) -> void` | Release the tree |
+| `json_get(int64 h, string key) -> int64` | Look up a child by key; returns another opaque handle (0 if absent) |
+| `json_int(int64 h, string key, int64 dflt) -> int64` | Read a child as int64; returns `dflt` if the key is missing or the value is not a number |
+| `json_str(int64 h, string key, string dflt) -> string` | Read a child as a string; returns `dflt` if missing or not a string |
+
+A handle is just `JVal *` cast to int64. The load function returns 0 on
+a missing or unparseable file, and every accessor returns its `dflt`
+argument on a 0 handle, so a loader built on top of these is a one-question
+per-field check rather than a separate "did it load" branch.
+
+```ionic
+let h = json_load("config.json");
+let n_layer   = json_int(h, "num_hidden_layers", 0);
+let n_head    = json_int(h, "num_attention_heads", 0);
+let hidden    = json_int(h, "hidden_size", 0);
+json_free(h);
+```
+
+This is what `load_config(path)` in `lib/nn.ionic` reads Hugging Face's
+`config.json` with. The four accessors are deliberately the whole
+surface: a generic JSON-tree walker would need a third parameter per call
+(path/index), which the typed accessors avoid by returning `dflt` when
+the field is missing or wrong-typed — the caller's question is "what is
+`hidden_size`?", not "walk the tree and tell me about every node".
+
+A returned `string` is owned by the runtime, so it has the same lifetime as
+the handle: free the handle when you are done with the strings it
+produced.
+
 ### MLX tensor backend
 
 Apple-silicon array runtime. A handle's type records its **pool**, not a
