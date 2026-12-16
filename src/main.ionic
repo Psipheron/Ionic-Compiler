@@ -50,6 +50,58 @@ fn print_usage() -> int64 {
     return 0;
 }
 
+fn build_runtime_obj(string rt_src_path, string out_obj_path) -> int64 {
+    // Compile the C runtime into out_obj_path. Returns 0 on success.
+    // `-mmacosx-version-min=13.0` matches the link step; without it, the runtime
+    // .o is built for the host's SDK (currently macOS 27 = newer) and the link
+    // issues a "built for newer macOS" warning (and may fail on older systems).
+    let cmd = str_concat("clang -mmacosx-version-min=13.0 -c ",
+                      str_concat(rt_src_path, str_concat(" -o ", out_obj_path)));
+    return system(cmd);
+}
+
+// Hash the runtime source content. The same source maps to the same hash, so
+// edits to `ionic_model_runtime.c` invalidate the cache automatically. The hash
+// is fnv-1a-32 over the bytes (str_hash semantics); the same hash is used in
+// both this file and `cache_key_path` so the lookup is self-consistent.
+fn runtime_hash(string rt_src_path) -> int64 {
+    let content = file_read(rt_src_path);
+    return str_hash(content);
+}
+
+// Path under cache_home where the compiled runtime .o for `rt_src_path` lives,
+// e.g. "/Users/alice/.cache/ionic/2639485360/rt.o". Returned string is owned by
+// the caller (no shared state).
+fn cache_key_path(string rt_src_path, string cache_home) -> string {
+    let h = runtime_hash(rt_src_path);
+    let p = str_concat(cache_home, str_concat("/.cache/ionic/", int64_to_str(h)));
+    return str_concat(p, "/rt.o");
+}
+
+// Returns 1 if a cached rt.o exists at cache_key_path, else 0. Doesn't copy or
+// run anything — a hit just means "use the cached path directly".
+fn cache_hit(string rt_src_path, string cache_home) -> int64 {
+    if (str_eq(cache_home, "") == 1) { return 0; }
+    let cached = cache_key_path(rt_src_path, cache_home);
+    if (file_size(cached) < 0) { return 0; }
+    return 1;
+}
+
+// Copy the freshly compiled `obj_path` into the cache. Best-effort: failures
+// (mkdir denied, cache_home read-only) are silently swallowed. There is no
+// return-value contract — the build succeeds whether or not the cache wrote.
+fn save_cached_runtime(string rt_src_path, string cache_home, string obj_path) -> int64 {
+    if (str_eq(cache_home, "") == 1) { return 0; }
+    let cached = cache_key_path(rt_src_path, cache_home);
+    // Make sure parent dir exists. -p creates parents; ignore mkdir failure
+    // (e.g. it already exists, or $HOME is read-only).
+    let parent = str_slice(cached, 0, str_len(cached) - 5);  // strip "/rt.o"
+    let mkdir_cmd = str_concat("mkdir -p ", str_concat(parent, " 2>/dev/null"));
+    system(mkdir_cmd);
+    let cmd = str_concat("cp ", str_concat(obj_path, str_concat(" ", cached)));
+    return system(cmd);
+}
+
 fn print_version() -> int64 {
     // Just the number, so `ionic --version | cut -d' ' -f2` and the usual
     // package-manager probes work without a prefix to strip.
@@ -237,14 +289,35 @@ if (cross_compiling == 1) {
     exit(0);
 }
 
+// ── Precompiled runtime cache ─────────────────────────────────────────────────
+//
+// Skip the ~0.14s `clang -c src/ionic_model_runtime.c` recompile on every link
+// by caching the runtime object file in $HOME/.cache/ionic/<hash>/rt.o. Hash
+// includes the runtime source content, so changes invalidate the cache
+// automatically. Cache miss: compile to /tmp, then save. Cache hit: link the
+// cached object directly — no clang invocation, no copy.
+let cache_home = getenv("HOME");
+let rt_obj_tmp = "/tmp/_ionic_runtime.o";
+let is_hit = cache_hit(rt_src, cache_home);
+mut rt_obj = rt_src;
+if (is_hit == 1) {
+    rt_obj = cache_key_path(rt_src, cache_home);
+} else {
+    let build_status = build_runtime_obj(rt_src, rt_obj_tmp);
+    if (build_status == 0) {
+        rt_obj = rt_obj_tmp;
+        save_cached_runtime(rt_src, cache_home, rt_obj_tmp);
+    }
+}
+
 mut link_cmd = "";
 if (g_target_linux == 1) {
     // -lm: glibc splits libm out of libc for sqrt/pow/floor/ceil/sin/... so the
     // runtime's math helpers need an explicit link on Linux. (macOS folds libm
     // into libSystem, so no flag is needed there.)
-    link_cmd = str_concat("clang ", str_concat(obj_path, str_concat(str_concat(" ", rt_src), str_concat(" -o ", str_concat(out_name, " -lm")))));
+    link_cmd = str_concat("clang ", str_concat(obj_path, str_concat(str_concat(" ", rt_obj), str_concat(" -o ", str_concat(out_name, " -lm")))));
 } else {
-    link_cmd = str_concat("clang -mmacosx-version-min=13.0 ", str_concat(obj_path, str_concat(str_concat(" ", rt_src), str_concat(" -o ", out_name))));
+    link_cmd = str_concat("clang -mmacosx-version-min=13.0 ", str_concat(obj_path, str_concat(str_concat(" ", rt_obj), str_concat(" -o ", out_name))));
 }
 
 // ── Optional ML backend linkage ──────────────────────────────────────────────

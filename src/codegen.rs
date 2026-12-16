@@ -1579,6 +1579,20 @@ impl Codegen {
                     (r, Type::Int64)
                 }
             }
+            "str_hash" => {
+                // Map to ionic_str_hash so the C runtime owns the only definition.
+                // Without this arm the bare `str_hash` symbol fell through to the
+                // default path, which emitted `@str_hash` with no definition —
+                // clang's link stage tries to resolve that name against the
+                // libc/libsystem symbols and silently picks something that isn't
+                // the FNV-1a the Ion `fn str_hash` in common.ionic documents, so
+                // hashes produced by this backend disagreed with hashes produced by
+                // the self-hosted backend for the same string.
+                let (s, _) = &args[0];
+                let r = self.fresh_reg();
+                self.emit(&format!("  {} = call i64 @ionic_str_hash(ptr {})", r, s));
+                (r, Type::Int64)
+            }
             "target_is_linux" => {
                 let r = self.fresh_reg();
                 self.emit(&format!("  {} = call i64 @ionic_target_is_linux()", r));
