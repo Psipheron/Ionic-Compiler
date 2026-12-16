@@ -3,7 +3,8 @@ import "imports.ionic";            // imp_* import resolver, g_parts fragments
 import "parser/parser.ionic";      // Parser, parse_program, g_parse_error_count
 import "semantic/checker.ionic";   // sc_program, sc_error_count
 import "opt/opt.ionic";            // opt_program
-import "codegen/elf.ionic";        // codegen_program (native), write_elf
+import "codegen/expr.ionic";       // codegen_program
+import "codegen/format/elf.ionic"; // write_elf (Linux ELF writer)
 
 mut ai        = 0;
 mut src_str   = "";
