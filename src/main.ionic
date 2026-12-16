@@ -102,6 +102,34 @@ fn save_cached_runtime(string rt_src_path, string cache_home, string obj_path) -
     return system(cmd);
 }
 
+// Resolve which runtime .o the link step should consume. Returns either the
+// cached path (a hit), the freshly compiled /tmp path (a miss), or the source
+// path as a last-resort fallback when no toolchain or cache is available.
+//
+// Wrapped in a function rather than inlined so its four working locals
+// (cache_home, rt_obj_tmp, is_hit, build_status) live in a dedicated frame
+// instead of main's. The current self-hosted codegen has a 4095-byte frame
+// ceiling that segfaults the host program on overflow, and main's frame is
+// already at that limit before the cache logic — so a few extra top-level
+// lets here would push it over and turn `./ionic file.ionic` into a SIGSEGV
+// instead of a binary.
+fn resolve_runtime(string rt_src_path) -> string {
+    let cache_home = getenv("HOME");
+    let rt_obj_tmp = "/tmp/_ionic_runtime.o";
+    let is_hit = cache_hit(rt_src_path, cache_home);
+    mut rt_obj = rt_src_path;
+    if (is_hit == 1) {
+        rt_obj = cache_key_path(rt_src_path, cache_home);
+    } else {
+        let build_status = build_runtime_obj(rt_src_path, rt_obj_tmp);
+        if (build_status == 0) {
+            rt_obj = rt_obj_tmp;
+            save_cached_runtime(rt_src_path, cache_home, rt_obj_tmp);
+        }
+    }
+    return rt_obj;
+}
+
 fn print_version() -> int64 {
     // Just the number, so `ionic --version | cut -d' ' -f2` and the usual
     // package-manager probes work without a prefix to strip.
@@ -296,19 +324,13 @@ if (cross_compiling == 1) {
 // includes the runtime source content, so changes invalidate the cache
 // automatically. Cache miss: compile to /tmp, then save. Cache hit: link the
 // cached object directly — no clang invocation, no copy.
-let cache_home = getenv("HOME");
-let rt_obj_tmp = "/tmp/_ionic_runtime.o";
-let is_hit = cache_hit(rt_src, cache_home);
-mut rt_obj = rt_src;
-if (is_hit == 1) {
-    rt_obj = cache_key_path(rt_src, cache_home);
-} else {
-    let build_status = build_runtime_obj(rt_src, rt_obj_tmp);
-    if (build_status == 0) {
-        rt_obj = rt_obj_tmp;
-        save_cached_runtime(rt_src, cache_home, rt_obj_tmp);
-    }
-}
+//
+// The whole thing is wrapped in `resolve_runtime` because main()'s frame budget
+// is already tight: four top-level let bindings here would push the program's
+// frame past the codegen backend's 4095-byte threshold (see docs/proposals for
+// the limit), and the only working compiler (target/release/ionic) silently
+// segfaults on overflow. A function-local frame does not inherit that limit.
+mut rt_obj = resolve_runtime(rt_src);
 
 mut link_cmd = "";
 if (g_target_linux == 1) {
